@@ -9,6 +9,8 @@ import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.Component;
@@ -99,6 +101,10 @@ public class SlayerSlots implements ClientModInitializer {
             }
             if (cmd.equals("sloticons")) {
                 reportIcons();
+                return false;
+            }
+            if (cmd.equals("slayerslots")) {
+                openMenu = true;   // opened next tick, after the chat box has closed
                 return false;
             }
             boolean bait = cmd.equals("slotbait");
@@ -202,6 +208,7 @@ public class SlayerSlots implements ClientModInitializer {
 
     /** Downloads the head textures from the community NotEnoughUpdates item repository. */
     void loadHeads() {
+        loadHead("Void Conqueror Enderman Skin", "PET_SKIN_ENDERMAN");
         for (String dye : new String[]{"Matcha", "Brick Red", "Celeste", "Byzantium", "Flame", "Sangria"})
             loadHead(dye + " Dye", "DYE_" + dye.toUpperCase(Locale.ROOT).replace(' ', '_'));
         for (String rune : new String[]{"Pestilence", "Snake", "Bite", "Darkness Within", "Spirit", "Couture",
@@ -219,7 +226,8 @@ public class SlayerSlots implements ClientModInitializer {
                 if (response.statusCode() != 200) return;
                 var item = com.google.gson.JsonParser.parseString(response.body()).getAsJsonObject();
                 String tag = text(item, "nbttag");
-                if (tag == null) return;
+                String shown = text(item, "displayname");
+                if (tag == null || shown == null || !shown.replaceAll("§.", "").contains(name)) return;   // wrong item
                 Matcher m = SKIN.matcher(tag);
                 if (m.find()) heads.put(key(name), new Look(null, null, m.group(1)));
             })
@@ -271,16 +279,23 @@ public class SlayerSlots implements ClientModInitializer {
         for (Identifier file : found.keySet()) {
             String path = file.getPath().substring("items/".length(), file.getPath().length() - ".json".length());
             var model = Identifier.fromNamespaceAndPath(file.getNamespace(), path);
-            // skip vanilla's own items
+            // skip menu graphics, then vanilla's own items
+            if (file.getNamespace().equals("skyblock_gui") || file.getNamespace().equals("fsr_generated")) continue;
             if (file.getNamespace().equals("minecraft") && net.minecraft.core.registries.BuiltInRegistries.ITEM.containsKey(model)) continue;
             String last = path.substring(path.lastIndexOf('/') + 1);
             packModels.put(path.contains("rune") && !last.contains("rune") ? last + "_rune" : last, model);
         }
     }
 
+    // drops whose name in Hypixel's pack differs from the in-game name
+    static final Map<String, String> PACK_NAMES = Map.of(
+        "exceedingly rare ender artifact upgrade", "exceedingly_rare_ender_artifact_upgrader",
+        "wilson's engineering plans", "wilson_engineering_plans",
+        "fine opal gemstone", "fine_opal_gem");
+
     Identifier packModel(String k) {
         String slug = k.replace("'", "").replaceAll("[^a-z0-9]+", "_");
-        List<String> tries = new ArrayList<>(List.of(slug));
+        List<String> tries = new ArrayList<>(List.of(PACK_NAMES.getOrDefault(k, slug), slug));
         String id = apiIds.get(k);
         if (id != null) tries.add(id.toLowerCase(Locale.ROOT));
         if (slug.endsWith("_rune")) tries.add("rune_" + slug.substring(0, slug.length() - 5));
@@ -294,7 +309,8 @@ public class SlayerSlots implements ClientModInitializer {
         indexPack();
         var file = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("slayerslots-pack-models.txt");
         String missing = table(slayer).stream().map(Loot::name)
-            .filter(n -> !seen.containsKey(key(n)) && packModel(key(n)) == null && !heads.containsKey(key(n)))
+            .filter(n -> !seen.containsKey(key(n)) && packModel(key(n)) == null && !heads.containsKey(key(n))
+                && (apiLooks.get(key(n)) == null || apiLooks.get(key(n)).skin() == null))
             .collect(java.util.stream.Collectors.joining(", "));
         try {
             java.nio.file.Files.write(file, packModels.values().stream().map(Object::toString).sorted().toList());
@@ -303,7 +319,7 @@ public class SlayerSlots implements ClientModInitializer {
         }
         var player = Minecraft.getInstance().player;
         if (player != null) player.sendSystemMessage(Component.literal(
-            "No pack texture for: " + (missing.isEmpty() ? "nothing" : missing) + ". Found " + packModels.size() + " pack models, saved to " + file));
+            "No pack texture for: " + (missing.isEmpty() ? "nothing" : missing) + ". Found " + packModels.size() + " pack models and " + heads.size() + " of 19 downloaded heads."));
     }
 
     /** Exact items you have seen are kept between game sessions. */
@@ -386,6 +402,10 @@ public class SlayerSlots implements ClientModInitializer {
     }
 
     void tick() {
+        if (openMenu) {
+            openMenu = false;
+            Minecraft.getInstance().gui.setScreen(new Menu());
+        }
         scanItems();
         detectBoss();
         long now = System.currentTimeMillis();
@@ -630,8 +650,12 @@ public class SlayerSlots implements ClientModInitializer {
                 g.pose().scale(2.5f, 2.5f);
                 g.item(icon(d.name()), 0, 0);
                 g.pose().popMatrix();
-                String label = font.width(d.name()) > W - 4 ? font.plainSubstrByWidth(d.name(), W - 10) + ".." : d.name();
-                g.centeredText(font, label, 0, 17, COLORS[d.tier()]);
+                float shrink = Math.min(1f, (W - 12f) / font.width(d.name()));
+                g.pose().pushMatrix();
+                g.pose().translate(0, 17);
+                g.pose().scale(shrink, shrink);
+                g.centeredText(font, d.name(), 0, 0, COLORS[d.tier()]);
+                g.pose().popMatrix();
                 g.pose().popMatrix();
             }
             // soft fade where items roll in and out
@@ -682,5 +706,74 @@ public class SlayerSlots implements ClientModInitializer {
                 g.pose().popMatrix();
             }
         }
+    }
+
+    boolean openMenu;
+
+    /** The /slayerslots menu: speed control plus every slayer's drops and odds. */
+    class Menu extends Screen {
+        String shown = slayer;
+
+        Menu() { super(Component.literal("Slayer Slots")); }
+
+        void changeSpeed(float by) {
+            speed = clamp(speed + by);
+            try { java.nio.file.Files.writeString(speedFile, Float.toString(speed)); }
+            catch (java.io.IOException ignored) { }   // still applies until you restart
+        }
+
+        @Override
+        protected void init() {
+            int mid = width / 2;
+            addRenderableWidget(Button.builder(Component.literal("-"), b -> changeSpeed(-0.25f)).bounds(mid - 100, 22, 20, 20).build());
+            addRenderableWidget(Button.builder(Component.literal("+"), b -> changeSpeed(0.25f)).bounds(mid + 30, 22, 20, 20).build());
+            addRenderableWidget(Button.builder(Component.literal("Done"), b -> onClose()).bounds(mid + 60, 22, 50, 20).build());
+            int tab = Math.min(62, (width - 8) / BOSSES.length);
+            int left = mid - tab * BOSSES.length / 2;
+            for (int i = 0; i < BOSSES.length; i++) {
+                String[] boss = BOSSES[i];
+                Button button = Button.builder(Component.literal(boss[1]), b -> { shown = boss[0]; rebuildWidgets(); })
+                    .bounds(left + i * tab, 46, tab - 2, 20).build();
+                button.active = !shown.equals(boss[0]);   // the open tab is greyed out
+                addRenderableWidget(button);
+            }
+        }
+
+        @Override
+        public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float delta) {
+            super.extractRenderState(g, mouseX, mouseY, delta);
+            int mid = width / 2;
+            g.centeredText(font, "Slayer Slots", mid, 8, 0xFFFFFFFF);
+            g.centeredText(font, "Speed " + speed + "x", mid - 25, 28, 0xFFFFFFFF);
+
+            List<Loot> loot = table(shown).stream().sorted(Comparator.comparingDouble(Loot::chance)).toList();
+            double[] sums = new double[6];
+            for (Loot l : loot) sums[tierOf(l.chance())] += l.chance();
+            int column = Math.min(62, (width - 8) / 5);
+            for (int tier = 5; tier >= 1; tier--) {
+                int x = mid + (3 - tier) * column;
+                g.centeredText(font, RARITY[tier], x, 72, COLORS[tier]);
+                g.centeredText(font, sums[tier] == 0 ? "-" : percent(sums[tier]), x, 82, COLORS[tier]);
+            }
+
+            int rows = (loot.size() + 1) / 2;
+            int rowHeight = Math.max(9, Math.min(12, (height - 110) / Math.max(1, rows)));
+            int half = Math.min(200, (width - 12) / 2);
+            g.fill(mid - half - 2, 94, mid + half + 2, 98 + rows * rowHeight, 0xB0000000);
+            for (int i = 0; i < loot.size(); i++) {
+                Loot l = loot.get(i);
+                int x = i < rows ? mid - half : mid + 4;
+                int y = 97 + (i % rows) * rowHeight;
+                String odds = percent(l.chance());
+                int room = half - 8 - font.width(odds) - 6;
+                String name = font.width(l.name()) > room ? font.plainSubstrByWidth(l.name(), room - 8) + ".." : l.name();
+                g.text(font, name, x, y, COLORS[tierOf(l.chance())]);
+                g.text(font, odds, x + half - 8 - font.width(odds), y, 0xFFFFFFFF);
+            }
+        }
+    }
+
+    static String percent(double chance) {
+        return new java.math.BigDecimal(chance).round(new java.math.MathContext(3)).stripTrailingZeros().toPlainString() + "%";
     }
 }
