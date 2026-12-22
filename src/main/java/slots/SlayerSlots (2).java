@@ -1,0 +1,354 @@
+package slots;
+
+import java.util.*;
+import java.util.regex.*;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+
+public class SlayerSlots implements ClientModInitializer {
+    record Drop(String name, int tier) {}
+    record Held(Component msg, Drop drop, long time) {}
+
+    static final Pattern DROP = Pattern.compile("^\\s*(PRAY RNGESUS|CRAZY RARE|VERY RARE|INSANE|RARE) DROP!\\s+(.+?)\\s*(?:\\(\\+[^)]*Magic Find[^)]*\\))?\\s*$");
+    static final int[] COLORS = {0xFF9E9E9E, 0xFF55AAFF, 0xFFC04BFF, 0xFFFF55FF, 0xFFFF4444, 0xFFFFD700};
+    // one list per slayer, ordered roughly common -> rare (that order sets the colors)
+    static final Map<String, String[]> POOLS = Map.of(
+        "Zombies", new String[]{"Foul Flesh", "Pestilence Rune", "Undead Catalyst", "Smite VI Book", "Revenant Shard", "Revenant Catalyst",
+            "Revenant Viscera", "Beheaded Horror", "Snake Rune", "Smite VII Book", "Shard of the Shredded", "Scythe Blade", "Warden Heart"},
+        "Spiders", new String[]{"Toxic Arrow Poison", "Tarantula Silk", "Spider Catalyst", "Bite Rune", "Bane of Arthropods VI Book",
+            "Tarantula Catalyst", "Fly Swatter", "Vial of Venom", "Tarantula Talisman", "Digested Mosquito", "Brick Red Dye"},
+        "Wolves", new String[]{"Hamster Wheel", "Spirit Rune", "Furball", "Critical VI Book", "Packmaster Shard", "Couture Rune",
+            "Red Claw Egg", "Grizzly Salmon", "Overflux Capacitor", "Celeste Dye"},
+        "Endermen", new String[]{"Twilight Arrow Poison", "Endersnake Rune", "Null Atom", "Mana Steal I Book", "Transmission Tuner",
+            "Hazmat Enderman", "Summoning Eye", "End Rune", "Sinful Dice", "Etherwarp Merger", "Pocket Espresso Machine",
+            "Handy Blood Chalice", "Void Conqueror Enderman", "Judgement Core", "Enchant Rune",
+            "Exceedingly Rare Ender Artifact Upgrader", "End Stone Idol", "Byzantium Dye"},
+        "Blazes", new String[]{"Enchanted Blaze Powder", "Bundle of Magma Arrows", "Mana Disintegrator", "Wisp's Ice-Flavored Water",
+            "Kelvin Inverter", "Lavatears Rune", "Scorched Books", "Scorched Power Crystal", "Inferno Demonlord Shard", "Archfiend Dice",
+            "Fiery Burst Rune", "High Class Archfiend Dice", "Wilson's Engineering Plans", "Subzero Inverter", "Flame Dye"},
+        "Vampires", new String[]{"Quantum Book Bundle", "Soultwist Rune", "Bubba Blister", "Fang-tastic Chocolate Chip",
+            "Guardian Lucky Block", "McGrubber's Burger", "Unfanged Vampire Part", "Sangria Dye"});
+
+    final Random random = new Random();
+    final List<Held> held = new ArrayList<>();
+    final List<Held> showing = new ArrayList<>();
+    final List<List<Drop>> reels = new ArrayList<>();
+    String slayer = "Zombies";
+    boolean questActive = true;
+    boolean resolved;
+    long start;           // start of the running animation, 0 = idle
+    int baitReel = -1;    // reel that teases this spin, -1 = none
+    int[] lastIndex;
+    boolean[] stopped;
+    int fanfare;
+
+    static final int LANDING = 40, REELS = 3, ROW = 60, W = 120, GAP = 8;
+    static final long COLLECT = 2500, HOLD = 900, BACK = 700;
+    static final Drop NOTHING = new Drop("Nothing", 0);
+
+    @Override
+    public void onInitializeClient() {
+        ClientReceiveMessageEvents.ALLOW_GAME.register((msg, overlay) -> overlay || onChat(msg));
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> tick());
+        ClientSendMessageEvents.ALLOW_COMMAND.register(cmd -> {
+            boolean bait = cmd.equals("slotbait");
+            if (!bait && !cmd.equals("slottest")) return true;
+            if (start != 0) return false;
+            begin();
+            showing.add(new Held(null, new Drop("Revenant Catalyst", 1), 0));
+            showing.add(new Held(null, new Drop("Snake Rune I", 3), 0));
+            if (bait) baitReel = REELS - 1;
+            return false;
+        });
+        HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("slayerslots", "reels"), this::render);
+    }
+
+    /** Returns false to hide the line until the reels reveal it. */
+    boolean onChat(Component msg) {
+        String s = msg.getString().replaceAll("§.", "").trim();
+        for (String key : POOLS.keySet())
+            if (s.startsWith("» Slay") && s.contains(key)) { slayer = key; questActive = true; }
+        if (s.startsWith("SLAYER QUEST STARTED")) questActive = true;
+        if (s.startsWith("SLAYER QUEST FAILED")) { questActive = false; flush(held); }
+        if (s.startsWith("NICE! SLAYER BOSS SLAIN") || s.startsWith("SLAYER QUEST COMPLETE")) {
+            questActive = false;
+            if (start == 0) begin();
+        }
+        Matcher m = DROP.matcher(s);
+        boolean collecting = start != 0 && !resolved;
+        if (!m.matches() || !(questActive || collecting)) return true;
+        int tier = switch (m.group(1)) {
+            case "RARE" -> 1; case "VERY RARE" -> 2; case "CRAZY RARE" -> 3;
+            case "INSANE" -> 4; default -> 5;
+        };
+        String name = m.group(2);
+        if (name.startsWith("(") && name.endsWith(")")) name = name.substring(1, name.length() - 1);
+        Held h = new Held(msg, new Drop(name, tier), System.currentTimeMillis());
+        (collecting ? showing : held).add(h);
+        return false;
+    }
+
+    void tick() {
+        long now = System.currentTimeMillis();
+        if (start != 0) {
+            if (!resolved && now - start >= COLLECT) resolve();
+        } else {
+            // drops that were not from a boss: never hide them longer than 15s
+            List<Held> old = new ArrayList<>(held.stream().filter(h -> now - h.time() > 15000).toList());
+            held.removeAll(old);
+            flush(old);
+        }
+    }
+
+    void flush(List<Held> list) {
+        var player = Minecraft.getInstance().player;
+        for (Held h : list)
+            if (player != null && h.msg() != null) player.sendSystemMessage(h.msg());
+        if (list == held) held.clear();
+    }
+
+    /** Opens the reels right away; the real results are filled in while they are still spinning. */
+    void begin() {
+        showing.clear();
+        showing.addAll(held);
+        held.clear();
+        String[] pool = POOLS.get(slayer);
+        reels.clear();
+        for (int r = 0; r < REELS; r++) {
+            List<Drop> strip = new ArrayList<>();
+            for (int i = 0; i < LANDING + 4; i++) {
+                int n = random.nextInt(pool.length);
+                strip.add(new Drop(pool[n], 1 + n * 5 / pool.length));
+            }
+            // the item a baiting reel rests on before rolling back
+            strip.set(LANDING + 1, new Drop(pool[pool.length - 1 - random.nextInt(2)], 5));
+            reels.add(strip);
+        }
+        baitReel = random.nextFloat() < 0.3f ? REELS - 1 : -1;
+        lastIndex = new int[REELS];
+        stopped = new boolean[REELS];
+        resolved = false;
+        fanfare = 0;
+        java.util.Arrays.fill(appeared, false);
+        start = System.currentTimeMillis();
+    }
+
+    void resolve() {
+        resolved = true;
+        for (int r = 0; r < REELS; r++)
+            reels.get(r).set(LANDING, r < showing.size() ? showing.get(r).drop() : NOTHING);
+    }
+
+    static final long SPIN_FROM = 2900;  // black cut and reel entrances come first
+    static final long[] APPEAR = {500, 1900, 1200};   // left first, then right, then middle
+    final boolean[] appeared = new boolean[REELS];
+
+    static long duration(int reel) { return 9000 + reel * 2500L; }
+
+    long settleTime(int reel) { return SPIN_FROM + duration(reel) + (reel == baitReel ? HOLD + BACK : 0); }
+
+    float position(int reel, long t) {
+        boolean bait = reel == baitReel;
+        float target = bait ? LANDING + 1 : LANDING;
+        float p = Math.max(0f, Math.min(1f, (t - SPIN_FROM) / (float) duration(reel)));
+        float pos = target * (1 - (float) Math.pow(1 - p, 3));
+        long after = t - SPIN_FROM - duration(reel) - HOLD;
+        if (bait && after > 0) {
+            float q = Math.min(1f, after / (float) BACK);
+            pos = target - q * q * (3 - 2 * q);
+        }
+        return pos;
+    }
+
+    static void sound(SoundEvent e, float pitch, float volume) {
+        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(e, pitch, volume));
+    }
+
+    static ItemStack icon(String n) {
+        Item item = n.equals("Nothing") ? Items.BARRIER
+            : n.contains("Rune") ? Items.MAGMA_CREAM
+            : n.contains("Book") ? Items.ENCHANTED_BOOK
+            : n.contains("Shard") ? Items.AMETHYST_SHARD
+            : n.contains("Powder") ? Items.BLAZE_POWDER
+            : n.contains("Arrows") ? Items.ARROW
+            : n.contains("Flesh") ? Items.ROTTEN_FLESH
+            : n.contains("Blade") ? Items.DIAMOND_HOE
+            : n.contains("Catalyst") || n.contains("Core") ? Items.NETHER_STAR
+            : n.contains("Poison") || n.contains("Water") ? Items.EXPERIENCE_BOTTLE
+            : n.contains("Eye") ? Items.ENDER_EYE
+            : n.contains("Heart") ? Items.HEART_OF_THE_SEA
+            : Items.EMERALD;
+        return new ItemStack(item);
+    }
+
+    static float smooth(float x) {
+        x = Math.max(0f, Math.min(1f, x));
+        return x * x * (3 - 2 * x);
+    }
+
+    /** Rounded rectangle, drawn at 4x resolution so the corners stay smooth when scaled up. */
+    static void rounded(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2, int radius, int color) {
+        g.pose().pushMatrix();
+        g.pose().scale(0.25f, 0.25f);
+        int r = radius * 4, left = x1 * 4, right = x2 * 4, top = y1 * 4, bottom = y2 * 4;
+        g.fill(left, top + r, right, bottom - r, color);
+        for (int row = 0; row < r; row++) {
+            double dy = r - row - 0.5;
+            int inset = (int) Math.round(r - Math.sqrt(r * r - dy * dy));
+            g.fill(left + inset, top + row, right - inset, top + row + 1, color);
+            g.fill(left + inset, bottom - row - 1, right - inset, bottom - row, color);
+        }
+        g.pose().popMatrix();
+    }
+
+    /** A lamp above a reel: bright flash when the reel arrives, then a soft glow. */
+    static void lamp(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
+        float flash = 1 - smooth(age / 700f);
+        float light = 0.18f + 0.82f * flash;
+        int warm = 0xFFF2B0;
+        g.nextStratum();
+        rounded(g, mid - 16, top - 28, mid + 16, top - 20, 4, 0xFF44444E);
+        rounded(g, mid - 10, top - 22, mid + 10, top - 14, 4, ((int) (90 + 165 * light) << 24) | warm);
+        // cone of light spreading down over the reel
+        for (int y = top - 14; y < bottom; y += 2) {
+            float down = (y - (top - 14)) / (float) (bottom - top + 14);
+            int spread = (int) (10 + (W / 2f) * Math.min(1f, down * 2.5f));
+            int alpha = (int) (120 * light * (1 - down));
+            if (alpha > 0) g.fill(mid - spread, y, mid + spread, y + 2, (alpha << 24) | warm);
+        }
+    }
+
+    void render(GuiGraphicsExtractor g, DeltaTracker delta) {
+        if (start == 0) return;
+        if (!resolved && System.currentTimeMillis() - start >= COLLECT) resolve();
+        var font = Minecraft.getInstance().font;
+        long t = System.currentTimeMillis() - start;
+        long end = settleTime(REELS - 1);
+        if (t > end + 4500) { start = 0; flush(showing); showing.clear(); return; }
+
+        boolean done = t >= end;
+        int width = REELS * (W + GAP) - GAP;
+        int half = ROW * 3 / 2;
+        float scale = Math.min(g.guiWidth() * 0.96f / width, g.guiHeight() * 0.94f / (half * 2 + 100));
+        int cx = g.guiWidth() / 2, cy = g.guiHeight() / 2;
+        int best = done ? reels.stream().mapToInt(r -> r.get(LANDING).tier()).max().orElse(0) : 0;
+
+        float zoom = 0, focus = 0;
+        for (int i = 0; i < REELS; i++) {
+            long toStop = settleTime(i) - t;
+            float a = toStop > 0 ? smooth((2200 - toStop) / 2200f) : 1 - smooth(-toStop / 350f);
+            if (a > zoom) {
+                zoom = a;
+                focus = -width / 2f + i * (W + GAP) + W / 2f;
+            }
+        }
+
+        g.fill(0, 0, g.guiWidth(), g.guiHeight(), t < APPEAR[0] ? 0xFF000000 : 0xF2000000);
+        g.pose().pushMatrix();
+        g.pose().translate(cx, cy);
+        g.pose().scale(scale * (1 + 0.7f * zoom), scale * (1 + 0.7f * zoom));
+        g.pose().translate(-focus * zoom, 0);
+        g.centeredText(font, done ? (best > 0 ? "YOU GOT" : "NO RARE DROP") : "SLAYER SLOTS", 0, -half - 46, 0xFFFFFFFF);
+
+        for (int i = 0; i < REELS; i++) {
+            float pos = position(i, t);
+            int index = Math.round(pos);
+            boolean settled = t >= settleTime(i);
+            if (index != lastIndex[i] && !settled && t > SPIN_FROM) {
+                lastIndex[i] = index;
+                sound(SoundEvents.NOTE_BLOCK_HAT.value(), 0.8f + Math.min(1f, (t - SPIN_FROM) / (float) duration(i)), 0.7f);
+            }
+            if (settled && !stopped[i]) {
+                stopped[i] = true;
+                // landing: heavy thud, bass hit and a chime
+                sound(SoundEvents.ANVIL_LAND, 0.6f, 0.5f);
+                sound(SoundEvents.NOTE_BLOCK_BASS.value(), 0.5f, 1f);
+                sound(SoundEvents.AMETHYST_BLOCK_CHIME, 0.9f + i * 0.25f, 1f);
+            }
+            int x = -width / 2 + i * (W + GAP);
+            long age = t - APPEAR[i];
+            if (age < 0) continue;              // not teleported in yet
+            if (!appeared[i]) {
+                appeared[i] = true;
+                sound(SoundEvents.ENDERMAN_TELEPORT, 1.2f, 0.8f);
+                sound(SoundEvents.NOTE_BLOCK_HAT.value(), 0.5f, 1f);   // lamp click
+            }
+            // teleport: starts as a tall thin streak and snaps into shape
+            float in = smooth(age / 220f);
+            g.pose().pushMatrix();
+            g.pose().translate(x + W / 2f, 0);
+            g.pose().scale(0.05f + 0.95f * in, 1.5f - 0.5f * in);
+            g.pose().translate(-(x + W / 2f), 0);
+            int border = settled ? COLORS[reels.get(i).get(LANDING).tier()] : 0xFF555566;
+            rounded(g, x - 3, -half - 3, x + W + 3, half + 3, 13, border);
+            rounded(g, x, -half, x + W, half, 10, 0xFF14141C);
+            g.enableScissor(x, -half + 6, x + W, half - 6);
+            for (int k = (int) pos - 2; k <= (int) pos + 3; k++) {
+                if (k < 0 || k >= reels.get(i).size()) continue;
+                // once a reel stops, only what you actually got stays visible
+                if (settled && k != LANDING) continue;
+                Drop d = reels.get(i).get(k);
+                g.pose().pushMatrix();
+                g.pose().translate(x + W / 2f, (pos - k) * ROW);   // float position = smooth scrolling
+                g.pose().pushMatrix();
+                g.pose().translate(-20, -26);
+                g.pose().scale(2.5f, 2.5f);
+                g.item(icon(d.name()), 0, 0);
+                g.pose().popMatrix();
+                String label = font.width(d.name()) > W - 4 ? font.plainSubstrByWidth(d.name(), W - 10) + ".." : d.name();
+                g.centeredText(font, label, 0, 17, COLORS[d.tier()]);
+                g.pose().popMatrix();
+            }
+            // soft fade where items roll in and out
+            g.fillGradient(x, -half + 6, x + W, -half + 34, 0xFF14141C, 0x0014141C);
+            g.fillGradient(x, half - 34, x + W, half - 6, 0x0014141C, 0xFF14141C);
+            g.disableScissor();
+            g.fill(x - 6, -1, x + 4, 1, 0xFFFFFFFF);
+            g.fill(x + W - 4, -1, x + W + 6, 1, 0xFFFFFFFF);
+            g.pose().popMatrix();
+            lamp(g, x + W / 2, -half, half, age);
+        }
+
+        if (done) {
+            long since = t - end;
+            float[] notes = {0.7f, 0.9f, 1.05f, 1.4f, 1.6f, 1.8f, 2.0f};
+            int count = best == 0 ? 0 : Math.min(notes.length, 2 + best);
+            if (fanfare < count && since > fanfare * 110L) {
+                sound(SoundEvents.NOTE_BLOCK_PLING.value(), notes[fanfare], 1f);
+                if (++fanfare == count) sound(best >= 3 ? SoundEvents.UI_TOAST_CHALLENGE_COMPLETE : SoundEvents.PLAYER_LEVELUP, 1f, 1f);
+            }
+            // more than three drops: list the rest underneath
+            for (int i = REELS; i < showing.size(); i++) {
+                Drop d = showing.get(i).drop();
+                g.centeredText(font, "+ " + d.name(), 0, half + 8 + (i - REELS) * 10, COLORS[d.tier()]);
+            }
+        }
+        g.pose().popMatrix();
+
+        if (done && best > 0) {
+            float s = (t - end) / 1000f;
+            Random r = new Random(7);
+            for (int i = 0; i < 50 * best; i++) {
+                double angle = r.nextDouble() * Math.PI * 2, speed = 80 + r.nextDouble() * 300;
+                g.pose().pushMatrix();
+                g.pose().translate((float) (cx + Math.cos(angle) * speed * s), (float) (cy + Math.sin(angle) * speed * s + 90 * s * s));
+                g.fill(0, 0, 4, 4, COLORS[1 + r.nextInt(5)]);
+                g.pose().popMatrix();
+            }
+        }
+    }
+}
