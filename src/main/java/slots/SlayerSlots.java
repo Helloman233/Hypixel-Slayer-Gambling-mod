@@ -80,6 +80,7 @@ public class SlayerSlots implements ClientModInitializer {
         });
         try { speed = clamp(Float.parseFloat(java.nio.file.Files.readString(speedFile).trim())); }
         catch (Exception ignored) { }   // no saved speed yet
+        loadItemList();
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("slayerslots", "reels"), this::render);
     }
 
@@ -127,7 +128,82 @@ public class SlayerSlots implements ClientModInitializer {
         return false;
     }
 
+    static String key(String name) {
+        return name.replaceAll("§.", "").replace("◆", "").trim()
+            .replaceAll("^\\d+x ", "").replaceAll(" [IVX]+$", "").toLowerCase(Locale.ROOT);
+    }
+
+    static String text(com.google.gson.JsonObject o, String field) {
+        return o.has(field) && o.get(field).isJsonPrimitive() ? o.get(field).getAsString() : null;
+    }
+
+    /** Public Hypixel list (no API key): item name to vanilla item, pack model and head skin. */
+    void loadItemList() {
+        var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create("https://api.hypixel.net/v2/resources/skyblock/items")).build();
+        java.net.http.HttpClient.newHttpClient()
+            .sendAsync(request, java.net.http.HttpResponse.BodyHandlers.ofString())
+            .thenAccept(response -> {
+                var root = com.google.gson.JsonParser.parseString(response.body()).getAsJsonObject();
+                for (var element : root.getAsJsonArray("items")) {
+                    var item = element.getAsJsonObject();
+                    String name = text(item, "name");
+                    if (name == null) continue;
+                    String skin = text(item, "skin");
+                    if (skin == null && item.has("skin") && item.get("skin").isJsonObject())
+                        skin = text(item.getAsJsonObject("skin"), "value");
+                    apiLooks.putIfAbsent(key(name), new Look(text(item, "material"), text(item, "item_model"), skin));
+                }
+            })
+            .exceptionally(error -> null);   // offline: keep the plain icons
+    }
+
+    void scanItems() {
+        var player = Minecraft.getInstance().player;
+        if (player == null || start != 0 || ++scanTimer % 10 != 0) return;
+        for (var slot : player.containerMenu.slots) {
+            ItemStack stack = slot.getItem();
+            if (stack.isEmpty()) continue;
+            String name = key(stack.getHoverName().getString());
+            if (!name.equals("enchanted book")) seen.put(name, stack.copy());
+        }
+    }
+
+    ItemStack icon(String name) {
+        String k = keys.computeIfAbsent(name, SlayerSlots::key);
+        ItemStack exact = seen.get(k);
+        if (exact != null) return exact;
+        Look look = apiLooks.get(k);
+        if (look == null) return built.computeIfAbsent(k, unused -> fallback(name));
+        return built.computeIfAbsent(k, unused -> build(look, name));
+    }
+
+    static ItemStack build(Look look, String name) {
+        if (look.model() != null) {
+            var model = Identifier.tryParse(look.model().toLowerCase(Locale.ROOT));
+            if (model != null) {
+                ItemStack stack = new ItemStack(Items.PAPER);
+                stack.set(net.minecraft.core.component.DataComponents.ITEM_MODEL, model);
+                return stack;
+            }
+        }
+        if (look.skin() != null) {
+            var texture = new com.mojang.authlib.properties.Property("textures", look.skin());
+            var properties = new com.mojang.authlib.properties.PropertyMap(com.google.common.collect.ImmutableMultimap.of("textures", texture));
+            var profile = new com.mojang.authlib.GameProfile(UUID.nameUUIDFromBytes(look.skin().getBytes()), "slot", properties);
+            ItemStack stack = new ItemStack(Items.PLAYER_HEAD);
+            stack.set(net.minecraft.core.component.DataComponents.PROFILE, net.minecraft.world.item.component.ResolvableProfile.createResolved(profile));
+            return stack;
+        }
+        if (look.material() != null) {
+            var id = Identifier.tryParse(look.material().toLowerCase(Locale.ROOT));
+            var item = id == null ? null : net.minecraft.core.registries.BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+            if (item != null) return new ItemStack(item);
+        }
+        return fallback(name);
+    }
+
     void tick() {
+        scanItems();
         long now = System.currentTimeMillis();
         if (start != 0) {
             if (!resolved && now - start >= COLLECT) resolve();
@@ -170,6 +246,12 @@ public class SlayerSlots implements ClientModInitializer {
         fanfare = 0;
         java.util.Arrays.fill(appeared, false);
         start = System.currentTimeMillis();
+        startNanos = System.nanoTime();
+        built.clear();   // picks up items learned since last spin
+        // opening sting as the screen cuts to black
+        sound(SoundEvents.BEACON_ACTIVATE, 1.8f, 0.8f);
+        sound(SoundEvents.AMETHYST_BLOCK_CHIME, 1.4f, 1f);
+        sound(SoundEvents.EXPERIENCE_ORB_PICKUP, 0.6f, 1f);
     }
 
     void resolve() {
@@ -182,6 +264,13 @@ public class SlayerSlots implements ClientModInitializer {
     static final long[] APPEAR = {500, 1900, 1200};   // left first, then right, then middle
     float speed = 1f;     // whole animation, set with /slotspeed
     final java.nio.file.Path speedFile = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("slayerslots-speed.txt");
+    record Look(String material, String model, String skin) {}
+    final Map<String, Look> apiLooks = new java.util.concurrent.ConcurrentHashMap<>();   // from Hypixel's item list
+    final Map<String, ItemStack> seen = new HashMap<>();    // exact items spotted in your inventory and menus
+    final Map<String, ItemStack> built = new HashMap<>();
+    final Map<String, String> keys = new HashMap<>();
+    long startNanos;     // fine-grained clock for smooth motion
+    int scanTimer;
     final boolean[] appeared = new boolean[REELS];
 
     static long duration(int reel) { return 9000 + reel * 2500L; }
@@ -205,7 +294,7 @@ public class SlayerSlots implements ClientModInitializer {
         Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(e, pitch, volume));
     }
 
-    static ItemStack icon(String n) {
+    static ItemStack fallback(String n) {
         Item item = n.equals("Nothing") ? Items.BARRIER
             : n.contains("Rune") ? Items.MAGMA_CREAM
             : n.contains("Book") ? Items.ENCHANTED_BOOK
@@ -227,19 +316,25 @@ public class SlayerSlots implements ClientModInitializer {
         return x * x * (3 - 2 * x);
     }
 
-    /** Rounded rectangle, drawn at 4x resolution so the corners stay smooth when scaled up. */
+    /** Rounded rectangle at 2x resolution; rows with the same inset are drawn as one strip. */
     static void rounded(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2, int radius, int color) {
         g.pose().pushMatrix();
-        g.pose().scale(0.25f, 0.25f);
-        int r = radius * 4, left = x1 * 4, right = x2 * 4, top = y1 * 4, bottom = y2 * 4;
+        g.pose().scale(0.5f, 0.5f);
+        int r = radius * 2, left = x1 * 2, right = x2 * 2, top = y1 * 2, bottom = y2 * 2;
         g.fill(left, top + r, right, bottom - r, color);
-        for (int row = 0; row < r; row++) {
-            double dy = r - row - 0.5;
-            int inset = (int) Math.round(r - Math.sqrt(r * r - dy * dy));
-            g.fill(left + inset, top + row, right - inset, top + row + 1, color);
-            g.fill(left + inset, bottom - row - 1, right - inset, bottom - row, color);
+        for (int row = 0; row < r; ) {
+            int inset = inset(r, row), next = row + 1;
+            while (next < r && inset(r, next) == inset) next++;
+            g.fill(left + inset, top + row, right - inset, top + next, color);
+            g.fill(left + inset, bottom - next, right - inset, bottom - row, color);
+            row = next;
         }
         g.pose().popMatrix();
+    }
+
+    static int inset(int r, int row) {
+        double dy = r - row - 0.5;
+        return (int) Math.round(r - Math.sqrt(r * r - dy * dy));
     }
 
     static int argb(float alpha, int rgb) {
@@ -250,17 +345,17 @@ public class SlayerSlots implements ClientModInitializer {
     static void beam(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
         float light = 0.75f + 0.25f * (1 - smooth(age / 700f));
         int ceiling = top - 260, floor = bottom + 30;
-        for (int y = ceiling; y < floor; y += 3) {
+        for (int y = ceiling; y < floor; y += 8) {
             float down = (y - ceiling) / (float) (floor - ceiling);
             float fade = 1 - 0.55f * down;
             // stacked widths give soft edges and a white-hot centre
-            for (int layer = 0; layer < 5; layer++) {
-                int spread = (int) ((14 + down * (W / 2f + 22)) * (1 - layer * 0.18f));
-                g.fill(mid - spread, y, mid + spread, y + 3, argb(0.11f * light * fade, layer < 3 ? 0xFFE9A8 : 0xFFFBEA));
+            for (int layer = 0; layer < 3; layer++) {
+                int spread = (int) ((14 + down * (W / 2f + 22)) * (1 - layer * 0.28f));
+                g.fill(mid - spread, y, mid + spread, y + 8, argb(0.18f * light * fade, layer < 2 ? 0xFFE9A8 : 0xFFFBEA));
             }
         }
-        for (int glow = 8; glow >= 1; glow--)
-            rounded(g, mid - W / 2 - glow * 3, top - glow * 3, mid + W / 2 + glow * 3, bottom + glow * 3, 10 + glow * 3, argb(0.045f * light, 0xFFE9A8));
+        for (int glow = 3; glow >= 1; glow--)
+            rounded(g, mid - W / 2 - glow * 8, top - glow * 8, mid + W / 2 + glow * 8, bottom + glow * 8, 10 + glow * 8, argb(0.1f * light, 0xFFE9A8));
     }
 
     /** A warm wash over the reel so it looks lit; strongest the moment it arrives. */
@@ -273,7 +368,7 @@ public class SlayerSlots implements ClientModInitializer {
         if (start == 0) return;
         if (!resolved && System.currentTimeMillis() - start >= COLLECT) resolve();
         var font = Minecraft.getInstance().font;
-        long t = (long) ((System.currentTimeMillis() - start) * speed);
+        long t = (long) ((System.nanoTime() - startNanos) / 1_000_000.0 * speed);
         long end = settleTime(REELS - 1);
         if (t > end + 4500) { start = 0; flush(showing); showing.clear(); return; }
 
@@ -381,7 +476,7 @@ public class SlayerSlots implements ClientModInitializer {
         if (done && best > 0) {
             float s = (t - end) / 1000f;
             Random r = new Random(7);
-            for (int i = 0; i < 50 * best; i++) {
+            for (int i = 0; i < 30 * best; i++) {
                 double angle = r.nextDouble() * Math.PI * 2, speed = 80 + r.nextDouble() * 300;
                 g.pose().pushMatrix();
                 g.pose().translate((float) (cx + Math.cos(angle) * speed * s), (float) (cy + Math.sin(angle) * speed * s + 90 * s * s));
