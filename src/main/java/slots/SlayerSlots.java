@@ -65,6 +65,10 @@ public class SlayerSlots implements ClientModInitializer {
         ClientReceiveMessageEvents.ALLOW_GAME.register((msg, overlay) -> overlay || onChat(msg));
         ClientTickEvents.END_CLIENT_TICK.register(mc -> tick());
         ClientSendMessageEvents.ALLOW_COMMAND.register(cmd -> {
+            if (cmd.equals("slotspeed") || cmd.startsWith("slotspeed ")) {
+                setSpeed(cmd.substring("slotspeed".length()).trim());
+                return false;
+            }
             boolean bait = cmd.equals("slotbait");
             if (!bait && !cmd.equals("slottest")) return true;
             if (start != 0) return false;
@@ -74,7 +78,28 @@ public class SlayerSlots implements ClientModInitializer {
             if (bait) baitReel = REELS - 1;
             return false;
         });
+        try { speed = clamp(Float.parseFloat(java.nio.file.Files.readString(speedFile).trim())); }
+        catch (Exception ignored) { }   // no saved speed yet
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("slayerslots", "reels"), this::render);
+    }
+
+    static float clamp(float v) { return Float.isFinite(v) ? Math.max(0.5f, Math.min(3f, v)) : 1f; }
+
+    void setSpeed(String arg) {
+        String reply;
+        try {
+            if (!arg.isEmpty()) {
+                speed = clamp(Float.parseFloat(arg));
+                java.nio.file.Files.writeString(speedFile, Float.toString(speed));
+            }
+            reply = "Slot speed: " + speed + "x (use /slotspeed 0.5 to 3)";
+        } catch (NumberFormatException e) {
+            reply = "Type a number, like /slotspeed 1.5";
+        } catch (java.io.IOException e) {
+            reply = "Slot speed: " + speed + "x (couldn't save it)";
+        }
+        var player = Minecraft.getInstance().player;
+        if (player != null) player.sendSystemMessage(Component.literal(reply));
     }
 
     /** Returns false to hide the line until the reels reveal it. */
@@ -155,6 +180,8 @@ public class SlayerSlots implements ClientModInitializer {
 
     static final long SPIN_FROM = 2900;  // black cut and reel entrances come first
     static final long[] APPEAR = {500, 1900, 1200};   // left first, then right, then middle
+    float speed = 1f;     // whole animation, set with /slotspeed
+    final java.nio.file.Path speedFile = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("slayerslots-speed.txt");
     final boolean[] appeared = new boolean[REELS];
 
     static long duration(int reel) { return 9000 + reel * 2500L; }
@@ -215,28 +242,38 @@ public class SlayerSlots implements ClientModInitializer {
         g.pose().popMatrix();
     }
 
-    /** A lamp above a reel: bright flash when the reel arrives, then a soft glow. */
-    static void lamp(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
-        float flash = 1 - smooth(age / 700f);
-        float light = 0.18f + 0.82f * flash;
-        int warm = 0xFFF2B0;
-        g.nextStratum();
-        rounded(g, mid - 16, top - 28, mid + 16, top - 20, 4, 0xFF44444E);
-        rounded(g, mid - 10, top - 22, mid + 10, top - 14, 4, ((int) (90 + 165 * light) << 24) | warm);
-        // cone of light spreading down over the reel
-        for (int y = top - 14; y < bottom; y += 2) {
-            float down = (y - (top - 14)) / (float) (bottom - top + 14);
-            int spread = (int) (10 + (W / 2f) * Math.min(1f, down * 2.5f));
-            int alpha = (int) (120 * light * (1 - down));
-            if (alpha > 0) g.fill(mid - spread, y, mid + spread, y + 2, (alpha << 24) | warm);
+    static int argb(float alpha, int rgb) {
+        return (Math.max(0, Math.min(255, (int) (alpha * 255))) << 24) | rgb;
+    }
+
+    /** Light pouring from the ceiling onto a reel, with a glow around it. Drawn behind the reel. */
+    static void beam(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
+        float light = 0.75f + 0.25f * (1 - smooth(age / 700f));
+        int ceiling = top - 260, floor = bottom + 30;
+        for (int y = ceiling; y < floor; y += 3) {
+            float down = (y - ceiling) / (float) (floor - ceiling);
+            float fade = 1 - 0.55f * down;
+            // stacked widths give soft edges and a white-hot centre
+            for (int layer = 0; layer < 5; layer++) {
+                int spread = (int) ((14 + down * (W / 2f + 22)) * (1 - layer * 0.18f));
+                g.fill(mid - spread, y, mid + spread, y + 3, argb(0.11f * light * fade, layer < 3 ? 0xFFE9A8 : 0xFFFBEA));
+            }
         }
+        for (int glow = 8; glow >= 1; glow--)
+            rounded(g, mid - W / 2 - glow * 3, top - glow * 3, mid + W / 2 + glow * 3, bottom + glow * 3, 10 + glow * 3, argb(0.045f * light, 0xFFE9A8));
+    }
+
+    /** A warm wash over the reel so it looks lit; strongest the moment it arrives. */
+    static void wash(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
+        float flash = 1 - smooth(age / 700f);
+        g.fillGradient(mid - W / 2, top, mid + W / 2, bottom, argb(0.22f + 0.6f * flash, 0xFFFBEA), argb(0.5f * flash, 0xFFFBEA));
     }
 
     void render(GuiGraphicsExtractor g, DeltaTracker delta) {
         if (start == 0) return;
         if (!resolved && System.currentTimeMillis() - start >= COLLECT) resolve();
         var font = Minecraft.getInstance().font;
-        long t = System.currentTimeMillis() - start;
+        long t = (long) ((System.currentTimeMillis() - start) * speed);
         long end = settleTime(REELS - 1);
         if (t > end + 4500) { start = 0; flush(showing); showing.clear(); return; }
 
@@ -257,7 +294,8 @@ public class SlayerSlots implements ClientModInitializer {
             }
         }
 
-        g.fill(0, 0, g.guiWidth(), g.guiHeight(), t < APPEAR[0] ? 0xFF000000 : 0xF2000000);
+        g.nextStratum();   // above the rest of the HUD
+        g.fill(0, 0, g.guiWidth(), g.guiHeight(), 0xFF000000);
         g.pose().pushMatrix();
         g.pose().translate(cx, cy);
         g.pose().scale(scale * (1 + 0.7f * zoom), scale * (1 + 0.7f * zoom));
@@ -289,6 +327,7 @@ public class SlayerSlots implements ClientModInitializer {
             }
             // teleport: starts as a tall thin streak and snaps into shape
             float in = smooth(age / 220f);
+            beam(g, x + W / 2, -half, half, age);
             g.pose().pushMatrix();
             g.pose().translate(x + W / 2f, 0);
             g.pose().scale(0.05f + 0.95f * in, 1.5f - 0.5f * in);
@@ -320,7 +359,7 @@ public class SlayerSlots implements ClientModInitializer {
             g.fill(x - 6, -1, x + 4, 1, 0xFFFFFFFF);
             g.fill(x + W - 4, -1, x + W + 6, 1, 0xFFFFFFFF);
             g.pose().popMatrix();
-            lamp(g, x + W / 2, -half, half, age);
+            wash(g, x + W / 2, -half, half, age);
         }
 
         if (done) {
