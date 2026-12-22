@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "slayerslots",
+  "version": "1.0.0",
+  "name": "Slayer Slots",
+  "environment": "client",
+  "entrypoints": { "client": ["slots.SlayerSlots"] },
+  "depends": { "minecraft": "~26.2", "fabric-api": "*", "java": ">=25" }
+}
