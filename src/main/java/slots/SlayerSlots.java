@@ -97,6 +97,10 @@ public class SlayerSlots implements ClientModInitializer {
                 if (player != null) player.sendSystemMessage(Component.literal("Slot slayer: " + slayer));
                 return false;
             }
+            if (cmd.equals("sloticons")) {
+                reportIcons();
+                return false;
+            }
             boolean bait = cmd.equals("slotbait");
             if (!bait && !cmd.equals("slottest")) return true;
             if (start != 0) return false;
@@ -186,6 +190,7 @@ public class SlayerSlots implements ClientModInitializer {
                     String skin = text(item, "skin");
                     if (skin == null && item.has("skin") && item.get("skin").isJsonObject())
                         skin = text(item.getAsJsonObject("skin"), "value");
+                    if (text(item, "id") != null) apiIds.putIfAbsent(key(name), text(item, "id"));
                     apiLooks.putIfAbsent(key(name), new Look(text(item, "material"), text(item, "item_model"), skin));
                 }
             })
@@ -254,23 +259,102 @@ public class SlayerSlots implements ClientModInitializer {
         return name.isEmpty() || table(slayer).stream().anyMatch(l -> name.startsWith(clean(l.name())));
     }
 
+    final Map<String, String> apiIds = new java.util.concurrent.ConcurrentHashMap<>();
+    final Map<String, Identifier> packModels = new HashMap<>();   // item models found in loaded resource packs
+    final com.google.gson.JsonObject savedItems = new com.google.gson.JsonObject();
+    final java.nio.file.Path itemFile = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("slayerslots-items.json");
+    boolean savedLoaded;
+
+    void indexPack() {
+        packModels.clear();
+        var found = Minecraft.getInstance().getResourceManager().listResources("items", id -> id.getPath().endsWith(".json"));
+        for (Identifier file : found.keySet()) {
+            String path = file.getPath().substring("items/".length(), file.getPath().length() - ".json".length());
+            var model = Identifier.fromNamespaceAndPath(file.getNamespace(), path);
+            // skip vanilla's own items
+            if (file.getNamespace().equals("minecraft") && net.minecraft.core.registries.BuiltInRegistries.ITEM.containsKey(model)) continue;
+            String last = path.substring(path.lastIndexOf('/') + 1);
+            packModels.put(path.contains("rune") && !last.contains("rune") ? last + "_rune" : last, model);
+        }
+    }
+
+    Identifier packModel(String k) {
+        String slug = k.replace("'", "").replaceAll("[^a-z0-9]+", "_");
+        List<String> tries = new ArrayList<>(List.of(slug));
+        String id = apiIds.get(k);
+        if (id != null) tries.add(id.toLowerCase(Locale.ROOT));
+        if (slug.endsWith("_rune")) tries.add("rune_" + slug.substring(0, slug.length() - 5));
+        for (String t : tries)
+            if (packModels.containsKey(t)) return packModels.get(t);
+        return null;
+    }
+
+    /** /sloticons: says which items still have placeholders and saves the pack's model names. */
+    void reportIcons() {
+        indexPack();
+        var file = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("slayerslots-pack-models.txt");
+        String missing = table(slayer).stream().map(Loot::name)
+            .filter(n -> !seen.containsKey(key(n)) && packModel(key(n)) == null && !heads.containsKey(key(n)))
+            .collect(java.util.stream.Collectors.joining(", "));
+        try {
+            java.nio.file.Files.write(file, packModels.values().stream().map(Object::toString).sorted().toList());
+        } catch (java.io.IOException e) {
+            missing += " (could not save the list)";
+        }
+        var player = Minecraft.getInstance().player;
+        if (player != null) player.sendSystemMessage(Component.literal(
+            "No pack texture for: " + (missing.isEmpty() ? "nothing" : missing) + ". Found " + packModels.size() + " pack models, saved to " + file));
+    }
+
+    /** Exact items you have seen are kept between game sessions. */
+    void loadSaved() {
+        var level = Minecraft.getInstance().level;
+        if (savedLoaded || level == null) return;
+        savedLoaded = true;
+        try {
+            var ops = level.registryAccess().createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE);
+            var root = com.google.gson.JsonParser.parseString(java.nio.file.Files.readString(itemFile)).getAsJsonObject();
+            for (var entry : root.entrySet()) {
+                savedItems.add(entry.getKey(), entry.getValue());
+                ItemStack.CODEC.parse(ops, entry.getValue()).result().ifPresent(stack -> seen.put(entry.getKey(), stack));
+            }
+        } catch (Exception ignored) { }   // nothing saved yet
+    }
+
+    void remember(String name, ItemStack stack) {
+        boolean onAList = POOLS.keySet().stream().anyMatch(sl -> table(sl).stream().anyMatch(l -> key(l.name()).equals(name)));
+        if (!onAList || savedItems.has(name)) return;
+        var ops = Minecraft.getInstance().level.registryAccess().createSerializationContext(com.mojang.serialization.JsonOps.INSTANCE);
+        ItemStack.CODEC.encodeStart(ops, stack).result().ifPresent(json -> {
+            savedItems.add(name, json);
+            try { java.nio.file.Files.writeString(itemFile, savedItems.toString()); }
+            catch (java.io.IOException ignored) { }
+        });
+    }
+
     void scanItems() {
+        loadSaved();
         var player = Minecraft.getInstance().player;
         if (player == null || start != 0 || ++scanTimer % 10 != 0) return;
         for (var slot : player.containerMenu.slots) {
             ItemStack stack = slot.getItem();
             if (stack.isEmpty()) continue;
             String name = key(stack.getHoverName().getString());
-            if (!name.equals("enchanted book")) seen.put(name, stack.copy());
+            if (!name.equals("enchanted book") && !seen.containsKey(name)) {
+                seen.put(name, stack.copy());
+                remember(name, stack);
+            }
         }
     }
 
     ItemStack icon(String name) {
         String k = keys.computeIfAbsent(name, SlayerSlots::key);
-        Look head = heads.get(k);
-        if (head != null) return built.computeIfAbsent(k, unused -> build(head, name));
         ItemStack exact = seen.get(k);
         if (exact != null) return exact;
+        Identifier model = packModel(k);
+        if (model != null) return built.computeIfAbsent(k, unused -> build(new Look(null, model.toString(), null), name));
+        Look head = heads.get(k);
+        if (head != null) return built.computeIfAbsent(k, unused -> build(head, name));
         Look look = apiLooks.get(k);
         if (look == null) return built.computeIfAbsent(k, unused -> fallback(name));
         return built.computeIfAbsent(k, unused -> build(look, name));
@@ -347,6 +431,7 @@ public class SlayerSlots implements ClientModInitializer {
         start = System.currentTimeMillis();
         startNanos = System.nanoTime();
         built.clear();   // picks up items learned since last spin
+        indexPack();
         // opening sting as the screen cuts to black
         sound(SoundEvents.BEACON_ACTIVATE, 1.8f, 0.8f);
         sound(SoundEvents.AMETHYST_BLOCK_CHIME, 1.4f, 1f);
