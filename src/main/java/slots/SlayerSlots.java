@@ -101,6 +101,7 @@ public class SlayerSlots implements ClientModInitializer {
         try { speed = clamp(Float.parseFloat(java.nio.file.Files.readString(speedFile).trim())); }
         catch (Exception ignored) { }   // no saved speed yet
         loadItemList();
+        loadHeads();
         HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("slayerslots", "reels"), this::render);
     }
 
@@ -177,6 +178,35 @@ public class SlayerSlots implements ClientModInitializer {
             .exceptionally(error -> null);   // offline: keep the plain icons
     }
 
+    final Map<String, Look> heads = new java.util.concurrent.ConcurrentHashMap<>();   // dye and rune head textures
+    static final Pattern SKIN = Pattern.compile("Value:\\s*\"([A-Za-z0-9+/=]+)\"");
+
+    /** Downloads the head textures from the community NotEnoughUpdates item repository. */
+    void loadHeads() {
+        for (String dye : new String[]{"Matcha", "Brick Red", "Celeste", "Byzantium", "Flame", "Sangria"})
+            loadHead(dye + " Dye", "DYE_" + dye.toUpperCase(Locale.ROOT).replace(' ', '_'));
+        for (String rune : new String[]{"Pestilence", "Snake", "Bite", "Darkness Within", "Spirit", "Couture",
+                "Endersnake", "End", "Enchant", "Lavatears", "Fiery Burst", "Soultwist"}) {
+            String id = rune.equals("Pestilence") ? "ZOMBIE_SLAUGHTER" : rune.toUpperCase(Locale.ROOT).replace(' ', '_');
+            loadHead(rune + " Rune", id + "_RUNE%3B1");
+        }
+    }
+
+    void loadHead(String name, String id) {
+        var url = java.net.URI.create("https://raw.githubusercontent.com/NotEnoughUpdates/NotEnoughUpdates-REPO/master/items/" + id + ".json");
+        java.net.http.HttpClient.newHttpClient()
+            .sendAsync(java.net.http.HttpRequest.newBuilder(url).build(), java.net.http.HttpResponse.BodyHandlers.ofString())
+            .thenAccept(response -> {
+                if (response.statusCode() != 200) return;
+                var item = com.google.gson.JsonParser.parseString(response.body()).getAsJsonObject();
+                String tag = text(item, "nbttag");
+                if (tag == null) return;
+                Matcher m = SKIN.matcher(tag);
+                if (m.find()) heads.put(key(name), new Look(null, null, m.group(1)));
+            })
+            .exceptionally(error -> null);
+    }
+
     void scanItems() {
         var player = Minecraft.getInstance().player;
         if (player == null || start != 0 || ++scanTimer % 10 != 0) return;
@@ -190,6 +220,8 @@ public class SlayerSlots implements ClientModInitializer {
 
     ItemStack icon(String name) {
         String k = keys.computeIfAbsent(name, SlayerSlots::key);
+        Look head = heads.get(k);
+        if (head != null) return built.computeIfAbsent(k, unused -> build(head, name));
         ItemStack exact = seen.get(k);
         if (exact != null) return exact;
         Look look = apiLooks.get(k);
@@ -452,10 +484,9 @@ public class SlayerSlots implements ClientModInitializer {
             rounded(g, x, -half, x + W, half, 10, 0xFF14141C);
             g.enableScissor(x, -half + 6, x + W, half - 6);
             for (int k = (int) pos - 2; k <= (int) pos + 3; k++) {
-                if (k < 0 || k >= reels.get(i).size()) continue;
-                // once a reel stops, only what you actually got stays visible
+                                // once a reel stops, only what you actually got stays visible
                 if (settled && k != LANDING) continue;
-                Drop d = reels.get(i).get(k);
+                Drop d = reels.get(i).get(Math.floorMod(k, reels.get(i).size()));
                 g.pose().pushMatrix();
                 g.pose().translate(x + W / 2f, (pos - k) * ROW);   // float position = smooth scrolling
                 int color = COLORS[d.tier()];
