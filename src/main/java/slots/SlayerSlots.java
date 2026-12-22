@@ -447,6 +447,7 @@ public class SlayerSlots implements ClientModInitializer {
         stopped = new boolean[REELS];
         resolved = false;
         fanfare = 0;
+        lastTick = 0;
         java.util.Arrays.fill(appeared, false);
         start = System.currentTimeMillis();
         startNanos = System.nanoTime();
@@ -477,15 +478,18 @@ public class SlayerSlots implements ClientModInitializer {
     int scanTimer;
     final boolean[] appeared = new boolean[REELS];
 
-    static long duration(int reel) { return 9000 + reel * 2500L; }
+    static long duration(int reel) { return 5000 + reel * 2000L; }
+    static final float ITEMS_PER_MS = 0.025f;   // how fast the reels spin
+    long lastTick;
 
     long settleTime(int reel) { return SPIN_FROM + duration(reel) + (reel == baitReel ? HOLD + BACK : 0); }
 
     float position(int reel, long t) {
         boolean bait = reel == baitReel;
         float target = bait ? LANDING + 1 : LANDING;
-        float p = Math.max(0f, Math.min(1f, (t - SPIN_FROM) / (float) duration(reel)));
-        float pos = target * (1 - (float) Math.pow(1 - p, 3));
+        // full speed right up to the stop, no slowing down
+        long left = SPIN_FROM + duration(reel) - Math.max(t, SPIN_FROM);
+        float pos = target - Math.max(0, left) * ITEMS_PER_MS;
         long after = t - SPIN_FROM - duration(reel) - HOLD;
         if (bait && after > 0) {
             float q = Math.min(1f, after / (float) BACK);
@@ -584,14 +588,13 @@ public class SlayerSlots implements ClientModInitializer {
         int cx = g.guiWidth() / 2, cy = g.guiHeight() / 2;
         int best = done ? reels.stream().mapToInt(r -> r.get(LANDING).tier()).max().orElse(0) : 0;
 
+        // camera cuts straight to each reel, then jumps to the next shortly after it lands
         float zoom = 0, focus = 0;
-        for (int i = 0; i < REELS; i++) {
-            long toStop = settleTime(i) - t;
-            float a = toStop > 0 ? smooth((2200 - toStop) / 2200f) : 1 - smooth(-toStop / 350f);
-            if (a > zoom) {
-                zoom = a;
-                focus = -width / 2f + i * (W + GAP) + W / 2f;
-            }
+        if (t >= SPIN_FROM && t < end + 800) {
+            int watching = 0;
+            while (watching < REELS - 1 && t >= settleTime(watching) + 500) watching++;
+            zoom = 1;
+            focus = -width / 2f + watching * (W + GAP) + W / 2f;
         }
 
         g.nextStratum();   // above the rest of the HUD
@@ -606,9 +609,10 @@ public class SlayerSlots implements ClientModInitializer {
             float pos = position(i, t);
             int index = Math.round(pos);
             boolean settled = t >= settleTime(i);
-            if (index != lastIndex[i] && !settled && t > SPIN_FROM) {
+            if (index != lastIndex[i] && !settled && t > SPIN_FROM && t - lastTick >= 65) {
                 lastIndex[i] = index;
-                sound(SoundEvents.NOTE_BLOCK_HAT.value(), 0.8f + Math.min(1f, (t - SPIN_FROM) / (float) duration(i)), 0.7f);
+                lastTick = t;   // one shared rattle, so three fast reels don't turn into noise
+                sound(SoundEvents.NOTE_BLOCK_HAT.value(), 1.4f, 0.7f);
             }
             if (settled && !stopped[i]) {
                 stopped[i] = true;
@@ -636,10 +640,10 @@ public class SlayerSlots implements ClientModInitializer {
             rounded(g, x - 3, -half - 3, x + W + 3, half + 3, 13, border);
             rounded(g, x, -half, x + W, half, 10, 0xFF14141C);
             g.enableScissor(x, -half + 6, x + W, half - 6);
-            for (int k = (int) pos - 2; k <= (int) pos + 3; k++) {
+            for (int k = (int) Math.floor(pos) - 2; k <= (int) Math.floor(pos) + 3; k++) {
                                 // once a reel stops, only what you actually got stays visible
                 if (settled && k != LANDING) continue;
-                Drop d = reels.get(i).get(Math.floorMod(k, reels.get(i).size()));
+                Drop d = reels.get(i).get(k >= 0 && k < reels.get(i).size() ? k : Math.floorMod(k, 30));
                 g.pose().pushMatrix();
                 g.pose().translate(x + W / 2f, (pos - k) * ROW);   // float position = smooth scrolling
                 int color = COLORS[d.tier()];
@@ -739,27 +743,41 @@ public class SlayerSlots implements ClientModInitializer {
             }
         }
 
+        /** A light gray frame with a dark middle, so the colored text stays readable. */
+        void box(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2) {
+            g.fill(x1, y1, x2, y2, 0xFFC6C6C6);
+            g.fill(x1 + 2, y1 + 2, x2 - 2, y2 - 2, 0xFF2B2B2B);
+        }
+
         @Override
         public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float delta) {
-            super.extractRenderState(g, mouseX, mouseY, delta);
             int mid = width / 2;
+            int tab = Math.min(62, (width - 8) / BOSSES.length);
+            int column = Math.min(62, (width - 8) / 5);
+            int half = Math.min(200, (width - 12) / 2);
+            int rows = (table(shown).size() + 1) / 2;
+            int rowHeight = Math.max(9, Math.min(12, (height - 110) / Math.max(1, rows)));
+            // backgrounds go first so the buttons sit on top of them
+            box(g, mid - 112, 3, mid + 122, 44);
+            g.fill(mid - tab * BOSSES.length / 2 - 3, 44, mid + tab * BOSSES.length / 2 + 1, 68, 0xFFC6C6C6);
+            for (int tier = 5; tier >= 1; tier--) {
+                int x = mid + (3 - tier) * column;
+                box(g, x - column / 2 + 1, 69, x + column / 2 - 1, 93);
+            }
+            box(g, mid - half - 4, 93, mid + half + 4, 100 + rows * rowHeight);
+            super.extractRenderState(g, mouseX, mouseY, delta);
             g.centeredText(font, "Slayer Slots", mid, 8, 0xFFFFFFFF);
             g.centeredText(font, "Speed " + speed + "x", mid - 25, 28, 0xFFFFFFFF);
 
             List<Loot> loot = table(shown).stream().sorted(Comparator.comparingDouble(Loot::chance)).toList();
             double[] sums = new double[6];
             for (Loot l : loot) sums[tierOf(l.chance())] += l.chance();
-            int column = Math.min(62, (width - 8) / 5);
             for (int tier = 5; tier >= 1; tier--) {
                 int x = mid + (3 - tier) * column;
                 g.centeredText(font, RARITY[tier], x, 72, COLORS[tier]);
                 g.centeredText(font, sums[tier] == 0 ? "-" : percent(sums[tier]), x, 82, COLORS[tier]);
             }
 
-            int rows = (loot.size() + 1) / 2;
-            int rowHeight = Math.max(9, Math.min(12, (height - 110) / Math.max(1, rows)));
-            int half = Math.min(200, (width - 12) / 2);
-            g.fill(mid - half - 2, 94, mid + half + 2, 98 + rows * rowHeight, 0xB0000000);
             for (int i = 0; i < loot.size(); i++) {
                 Loot l = loot.get(i);
                 int x = i < rows ? mid - half : mid + 4;
@@ -771,6 +789,12 @@ public class SlayerSlots implements ClientModInitializer {
                 g.text(font, odds, x + half - 8 - font.width(odds), y, 0xFFFFFFFF);
             }
         }
+    }
+
+    /** Light gray frame with a dark inside so colored text stays readable. */
+    static void box(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2) {
+        g.fill(x1, y1, x2, y2, 0xFFC6C6C6);
+        g.fill(x1 + 2, y1 + 2, x2 - 2, y2 - 2, 0xFF2A2A30);
     }
 
     static String percent(double chance) {
