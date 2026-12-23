@@ -828,11 +828,11 @@ public class SlayerSlots implements ClientModInitializer {
 
         @Override
         protected void init() {
-            int mid = width / 2;
+            int mid = (width - side()) / 2;
             addRenderableWidget(Button.builder(Component.literal("-"), b -> changeSpeed(-0.25f)).bounds(mid - 100, 22, 20, 20).build());
             addRenderableWidget(Button.builder(Component.literal("+"), b -> changeSpeed(0.25f)).bounds(mid + 30, 22, 20, 20).build());
             addRenderableWidget(Button.builder(Component.literal("Done"), b -> onClose()).bounds(mid + 60, 22, 50, 20).build());
-            int tab = Math.min(62, (width - 8) / BOSSES.length);
+            int tab = Math.min(62, (width - side() - 8) / BOSSES.length);
             int left = mid - tab * BOSSES.length / 2;
             for (int i = 0; i < BOSSES.length; i++) {
                 String[] boss = BOSSES[i];
@@ -843,6 +843,37 @@ public class SlayerSlots implements ClientModInitializer {
             }
         }
 
+        /** Room kept free on the right for the command list. */
+        int side() { return Math.max(96, Math.min(130, width / 5)); }
+
+        /** Each command, then what it does in short lines. */
+        static final String[][] COMMANDS = {
+            {"/slayerslots", "Opens this menu"},
+            {"/slottest [0-5]", "Test spin with that", "many drops"},
+            {"/slotbait [0-5]", "Test spin where", "every reel baits"},
+            {"/slotspeed 0.5-3", "Sets animation speed.", "No number shows it"},
+            {"/slotslayer <name>", "Picks the slayer:", "zombie, spider, wolf,", "enderman, blaze,", "vampire"},
+            {"/sloticons", "Lists missing item", "textures"}};
+
+        void commandList(GuiGraphicsExtractor g) {
+            int left = width - side() + 1;
+            float scale = Math.min(0.8f, (side() - 10) / 132f);   // small text
+            int rows = 1;
+            for (String[] command : COMMANDS) rows += command.length + 1;
+            box(g, left, 3, width - 2, 12 + (int) (rows * 10 * scale));
+            g.pose().pushMatrix();
+            g.pose().translate(left + 5, 8);
+            g.pose().scale(scale, scale);
+            g.text(font, "Commands", 0, 0, 0xFF55FFFF);
+            int y = 16;
+            for (String[] command : COMMANDS) {
+                g.text(font, command[0], 0, y, 0xFFFFD700);
+                for (int i = 1; i < command.length; i++) g.text(font, command[i], 0, y + i * 10, 0xFFFFFFFF);
+                y += command.length * 10 + 8;
+            }
+            g.pose().popMatrix();
+        }
+
         /** A light gray frame with a dark middle, so the colored text stays readable. */
         void box(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2) {
             g.fill(x1, y1, x2, y2, 0xFFC6C6C6);
@@ -851,10 +882,10 @@ public class SlayerSlots implements ClientModInitializer {
 
         @Override
         public void extractRenderState(GuiGraphicsExtractor g, int mouseX, int mouseY, float delta) {
-            int mid = width / 2;
-            int tab = Math.min(62, (width - 8) / BOSSES.length);
-            int column = Math.min(62, (width - 8) / 5);
-            int half = Math.min(200, (width - 12) / 2);
+            int mid = (width - side()) / 2;
+            int tab = Math.min(62, (width - side() - 8) / BOSSES.length);
+            int column = Math.min(62, (width - side() - 8) / 5);
+            int half = Math.min(200, (width - side() - 12) / 2);
             // one line per header (no odds) or drop, grouped by the lowest boss tier that gives it
             List<Loot> loot = table(shown).stream().sorted(Comparator.comparingDouble(Loot::chance)).toList();
             List<Loot> lines = new ArrayList<>();
@@ -877,6 +908,7 @@ public class SlayerSlots implements ClientModInitializer {
             }
             box(g, mid - half - 4, 93, mid + half + 4, 100 + tallest * rowHeight);
             super.extractRenderState(g, mouseX, mouseY, delta);
+            commandList(g);
             g.centeredText(font, "Slayer Slots", mid, 8, 0xFFFFFFFF);
             g.centeredText(font, "Speed " + speed + "x", mid - 25, 28, 0xFFFFFFFF);
 
