@@ -105,13 +105,13 @@ public class SlayerSlots implements ClientModInitializer {
     boolean questActive = true;
     boolean resolved;
     long start;           // start of the running animation, 0 = idle
-    int baitReel = -1;    // reel that teases this spin, -1 = none
+    // per reel: 1 = slides past then rolls back, -1 = stops short then creeps on, 0 = honest
     int[] lastIndex;
     boolean[] stopped;
     int fanfare;
 
-    static final int LANDING = 40, REELS = 3, ROW = 60, W = 120, GAP = 8;
-    static final long COLLECT = 2500, HOLD = 900, BACK = 700;
+    static final int LANDING = 40, ROW = 60, W = 120, GAP = 8;
+    static final long COLLECT = 1500;
     static final Drop NOTHING = new Drop("Nothing", 0);
 
     @Override
@@ -139,16 +139,19 @@ public class SlayerSlots implements ClientModInitializer {
                 openMenu = true;   // opened next tick, after the chat box has closed
                 return false;
             }
-            boolean bait = cmd.equals("slotbait");
-            if (!bait && !cmd.equals("slottest")) return true;
+            String[] words = cmd.split(" ");
+            boolean forced = words[0].equals("slotbait");
+            if (!forced && !words[0].equals("slottest")) return true;
             if (start != 0) return false;
+            // "/slottest 2" tests two drops; with no number it picks 0 to 3
+            int count = words.length > 1 && words[1].matches("[0-5]") ? Integer.parseInt(words[1]) : random.nextInt(4);
             begin();
+            forceBait = forced;
             List<Loot> loot = table(slayer);
-            for (int n = 0; n < 2; n++) {
+            for (int i = 0; i < count; i++) {
                 Loot pick = loot.get(random.nextInt(loot.size()));
                 showing.add(new Held(null, new Drop(pick.name(), tierOf(pick.chance())), 0));
             }
-            if (bait) baitReel = REELS - 1;
             return false;
         });
         try { speed = clamp(Float.parseFloat(java.nio.file.Files.readString(speedFile).trim())); }
@@ -463,27 +466,13 @@ public class SlayerSlots implements ClientModInitializer {
         showing.clear();
         showing.addAll(held);
         held.clear();
-        List<Drop> pool = table(slayer).stream().map(l -> new Drop(l.name(), tierOf(l.chance()))).toList();
-        List<Drop> best = pool.stream().filter(d -> d.tier() >= 4).toList();
-        if (best.isEmpty()) best = pool;
         reels.clear();
-        for (int r = 0; r < REELS; r++) {
-            List<Drop> strip = new ArrayList<>();
-            for (int i = 0; i < LANDING + 4; i++) strip.add(pool.get(random.nextInt(pool.size())));
-            // the item a baiting reel rests on before rolling back
-            strip.set(LANDING + 1, best.get(random.nextInt(best.size())));
-            reels.add(strip);
-        }
-        baitReel = random.nextFloat() < 0.3f ? REELS - 1 : -1;
-        lastIndex = new int[REELS];
-        stopped = new boolean[REELS];
         resolved = false;
+        forceBait = false;
         fanfare = 0;
         lastTick = 0;
         impactAt = 0;
-        java.util.Arrays.fill(appeared, false);
         start = System.currentTimeMillis();
-        startNanos = System.nanoTime();
         built.clear();   // picks up items learned since last spin
         indexPack();
         // opening sting as the screen cuts to black
@@ -492,14 +481,70 @@ public class SlayerSlots implements ClientModInitializer {
         sound(SoundEvents.EXPERIENCE_ORB_PICKUP, 0.6f, 1f);
     }
 
+    /** Runs after a short black pause: one reel per drop, and always at least one. */
     void resolve() {
         resolved = true;
-        for (int r = 0; r < REELS; r++)
-            reels.get(r).set(LANDING, r < showing.size() ? grade(showing.get(r).drop()) : NOTHING);
+        int n = Math.max(1, Math.min(MAX_REELS, showing.size()));
+        List<Drop> pool = table(slayer).stream().map(l -> new Drop(l.name(), tierOf(l.chance()))).toList();
+        reels.clear();
+        for (int r = 0; r < n; r++) {
+            List<Drop> strip = new ArrayList<>();
+            for (int i = 0; i < LANDING + 12; i++)
+                strip.add(random.nextFloat() < 0.2f ? NOTHING : pool.get(random.nextInt(pool.size())));
+            strip.set(LANDING, r < showing.size() ? grade(showing.get(r).drop()) : NOTHING);
+            reels.add(strip);
+        }
+        stops = new float[n][];
+        holds = new long[n][];
+        for (int r = 0; r < n; r++) plan(r, forceBait || random.nextFloat() < 0.3f);
+        lastIndex = new int[n];
+        stopped = new boolean[n];
+        appeared = new boolean[n];
+        spinFrom = appearAt(n > 1 ? 1 : 0) + 900;
+        for (int r = 0; r < n; r++) spinFrom = Math.max(spinFrom, appearAt(r) + 900);
+        startNanos = System.nanoTime();
     }
 
-    static final long SPIN_FROM = 2900;  // black cut and reel entrances come first
-    static final long[] APPEAR = {500, 1900, 1200};   // left first, then right, then middle
+    /**
+     * Where a reel rests, relative to the real result, ending on 0. A bait rests three or six
+     * items away, so the real result is never peeking out above or below it.
+     */
+    void plan(int r, boolean baiting) {
+        int fakes = !baiting ? 0 : random.nextFloat() < 0.3f ? 2 : 1;
+        int side = random.nextBoolean() ? 1 : -1;
+        stops[r] = new float[fakes + 1];
+        holds[r] = new long[fakes + 1];
+        List<Loot> loot = table(slayer);
+        List<Loot> rare = loot.stream().filter(l -> tierOf(l.chance()) >= 4).toList();
+        for (int i = 0; i <= fakes; i++) {
+            int offset = (fakes - i) * 3 * side;
+            // every stop is a little off-centre, so a real landing looks like a bait at first
+            stops[r][i] = i < fakes || fakes == 0 ? offset + random.nextFloat() * 0.6f - 0.3f : 0;
+            holds[r][i] = 200 + random.nextInt(900);
+            if (offset == 0) continue;
+            List<Loot> from = rare.isEmpty() || random.nextBoolean() ? loot : rare;
+            Loot tease = from.get(random.nextInt(from.size()));
+            reels.get(r).set(LANDING + offset, new Drop(tease.name(), tierOf(tease.chance())));
+        }
+        if (fakes == 0) {   // plain landing: drift, pause, then settle onto the line
+            stops[r] = new float[]{stops[r][0], 0};
+            holds[r] = new long[]{holds[r][0], 0};
+        }
+    }
+
+    /** Reels teleport in from the outside towards the middle: left, right, next left... */
+    long appearAt(int i) {
+        int n = reels.size();
+        int rank = i < (n + 1) / 2 ? 2 * i : 2 * (n - 1 - i) + 1;
+        return 300 + rank * 600L;
+    }
+
+    long spinFrom;       // set once the number of reels is known
+    boolean forceBait;
+    float[][] stops;
+    long[][] holds;
+    static final int MAX_REELS = 5;
+    static final long MOVE = 650;
     float speed = 1f;     // whole animation, set with /slotspeed
     final java.nio.file.Path speedFile = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("slayerslots-speed.txt");
     record Look(String material, String model, String skin) {}
@@ -509,124 +554,63 @@ public class SlayerSlots implements ClientModInitializer {
     final Map<String, String> keys = new HashMap<>();
     long startNanos;     // fine-grained clock for smooth motion
     int scanTimer;
-    final boolean[] appeared = new boolean[REELS];
+    boolean[] appeared;
 
-    static long duration(int reel) { return 5000 + reel * 2000L; }
-    static final float ITEMS_PER_MS = 0.008f;   // how fast the reels spin
+    static long duration(int reel) { return 7000 + reel * 2000L; }
     long lastTick;
     long impactAt;       // when the last reel landed
 
-    long settleTime(int reel) { return SPIN_FROM + duration(reel) + (reel == baitReel ? HOLD + BACK : 0); }
+    long settleTime(int reel) {
+        long time = spinFrom + duration(reel);
+        for (int i = 0; i + 1 < stops[reel].length; i++) time += holds[reel][i] + MOVE;
+        return time;
+    }
 
     float position(int reel, long t) {
-        boolean bait = reel == baitReel;
-        float target = bait ? LANDING + 1 : LANDING;
-        // full speed right up to the stop, no slowing down
-        long left = SPIN_FROM + duration(reel) - Math.max(t, SPIN_FROM);
-        float pos = target - Math.max(0, left) * ITEMS_PER_MS;
-        long after = t - SPIN_FROM - duration(reel) - HOLD;
-        if (bait && after > 0) {
-            float q = Math.min(1f, after / (float) BACK);
-            pos = target - q * q * (3 - 2 * q);
+        float[] path = stops[reel];
+        float p = Math.max(0f, Math.min(1f, (t - spinFrom) / (float) duration(reel)));
+        float pos = (LANDING + path[0]) * (1 - (float) Math.pow(1 - p, 3.2));   // long, slow roll to a stop
+        long after = t - spinFrom - duration(reel);
+        for (int i = 0; i + 1 < path.length && after > holds[reel][i]; i++) {
+            after -= holds[reel][i];
+            float q = smooth(after / (float) MOVE);
+            pos = LANDING + path[i] + (path[i + 1] - path[i]) * q;
+            after -= MOVE;
         }
         return pos;
     }
 
-    static void sound(SoundEvent e, float pitch, float volume) {
-        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(e, pitch, volume));
-    }
-
-    static ItemStack fallback(String n) {
-        Item item = n.equals("Nothing") ? Items.BARRIER
-            : n.matches(".* (I|III|VI|VII)") && !n.contains("Rune") ? Items.ENCHANTED_BOOK
-            : n.contains("Rune") ? Items.MAGMA_CREAM
-            : n.contains("Book") ? Items.ENCHANTED_BOOK
-            : n.contains("Shard") ? Items.AMETHYST_SHARD
-            : n.contains("Powder") ? Items.BLAZE_POWDER
-            : n.contains("Arrows") ? Items.ARROW
-            : n.contains("Flesh") ? Items.ROTTEN_FLESH
-            : n.contains("Blade") ? Items.DIAMOND_HOE
-            : n.contains("Catalyst") || n.contains("Core") ? Items.NETHER_STAR
-            : n.contains("Poison") || n.contains("Water") ? Items.EXPERIENCE_BOTTLE
-            : n.contains("Eye") ? Items.ENDER_EYE
-            : n.contains("Heart") ? Items.HEART_OF_THE_SEA
-            : Items.EMERALD;
-        return new ItemStack(item);
-    }
-
-    static float smooth(float x) {
-        x = Math.max(0f, Math.min(1f, x));
-        return x * x * (3 - 2 * x);
-    }
-
-    /** Rounded rectangle at 2x resolution; rows with the same inset are drawn as one strip. */
-    static void rounded(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2, int radius, int color) {
-        g.pose().pushMatrix();
-        g.pose().scale(0.5f, 0.5f);
-        int r = radius * 2, left = x1 * 2, right = x2 * 2, top = y1 * 2, bottom = y2 * 2;
-        g.fill(left, top + r, right, bottom - r, color);
-        for (int row = 0; row < r; ) {
-            int inset = inset(r, row), next = row + 1;
-            while (next < r && inset(r, next) == inset) next++;
-            g.fill(left + inset, top + row, right - inset, top + next, color);
-            g.fill(left + inset, bottom - next, right - inset, bottom - row, color);
-            row = next;
-        }
-        g.pose().popMatrix();
-    }
-
-    static int inset(int r, int row) {
-        double dy = r - row - 0.5;
-        return (int) Math.round(r - Math.sqrt(r * r - dy * dy));
-    }
-
-    static int argb(float alpha, int rgb) {
-        return (Math.max(0, Math.min(255, (int) (alpha * 255))) << 24) | rgb;
-    }
-
-    /** Light pouring from the ceiling onto a reel, with a glow around it. Drawn behind the reel. */
-    static void beam(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
-        float light = 0.75f + 0.25f * (1 - smooth(age / 700f));
-        int ceiling = top - 260, floor = bottom + 30;
-        for (int y = ceiling; y < floor; y += 8) {
-            float down = (y - ceiling) / (float) (floor - ceiling);
-            float fade = 1 - 0.55f * down;
-            // stacked widths give soft edges and a white-hot centre
-            for (int layer = 0; layer < 3; layer++) {
-                int spread = (int) ((14 + down * (W / 2f + 22)) * (1 - layer * 0.28f));
-                g.fill(mid - spread, y, mid + spread, y + 8, argb(0.18f * light * fade, layer < 2 ? 0xFFE9A8 : 0xFFFBEA));
-            }
-        }
-        for (int glow = 3; glow >= 1; glow--)
-            rounded(g, mid - W / 2 - glow * 8, top - glow * 8, mid + W / 2 + glow * 8, bottom + glow * 8, 10 + glow * 8, argb(0.1f * light, 0xFFE9A8));
-    }
-
-    /** A warm wash over the reel so it looks lit; strongest the moment it arrives. */
-    static void wash(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
-        float flash = 1 - smooth(age / 700f);
-        g.fillGradient(mid - W / 2, top, mid + W / 2, bottom, argb(0.22f + 0.6f * flash, 0xFFFBEA), argb(0.5f * flash, 0xFFFBEA));
-    }
-
     void render(GuiGraphicsExtractor g, DeltaTracker delta) {
         if (start == 0) return;
-        if (!resolved && System.currentTimeMillis() - start >= COLLECT) resolve();
+        if (!resolved) {
+            if (System.currentTimeMillis() - start < COLLECT) {   // black while the drops arrive
+                g.nextStratum();
+                g.fill(0, 0, g.guiWidth(), g.guiHeight(), 0xFF000000);
+                return;
+            }
+            resolve();
+        }
+        int n = reels.size();
         var font = Minecraft.getInstance().font;
         long t = (long) ((System.nanoTime() - startNanos) / 1_000_000.0 * speed);
-        long end = settleTime(REELS - 1);
+        long end = 0;
+        for (int i = 0; i < n; i++) end = Math.max(end, settleTime(i));
+        long finished = end;
         if (t > end + 4500) { start = 0; flush(showing); showing.clear(); return; }
 
         boolean done = t >= end;
-        int width = REELS * (W + GAP) - GAP;
+        int width = n * (W + GAP) - GAP;
+        int legendWidth = Math.max(width, 376);
         int half = ROW * 3 / 2;
-        float scale = Math.min(g.guiWidth() * 0.96f / width, g.guiHeight() * 0.94f / (half * 2 + 100));
+        float scale = Math.min(g.guiWidth() * 0.96f / legendWidth, g.guiHeight() * 0.94f / (half * 2 + 100));
         int cx = g.guiWidth() / 2, cy = g.guiHeight() / 2;
         int best = done ? reels.stream().mapToInt(r -> r.get(LANDING).tier()).max().orElse(0) : 0;
 
         // camera cuts straight to each reel, then jumps to the next shortly after it lands
         float zoom = 0, focus = 0;
-        if (t >= SPIN_FROM && t < end + 800) {
+        if (t >= spinFrom && t < finished + 800) {
             int watching = 0;
-            while (watching < REELS - 1 && t >= settleTime(watching) + 500) watching++;
+            while (watching < n - 1 && t >= settleTime(watching) + 500) watching++;
             zoom = 1;
             focus = -width / 2f + watching * (W + GAP) + W / 2f;
         }
@@ -639,11 +623,11 @@ public class SlayerSlots implements ClientModInitializer {
         g.pose().translate(-focus * zoom, 0);
         g.centeredText(font, done ? (best > 0 ? "YOU GOT" : "NO RARE DROP") : "SLAYER SLOTS", 0, -half - 46, 0xFFFFFFFF);
 
-        for (int i = 0; i < REELS; i++) {
+        for (int i = 0; i < n; i++) {
             float pos = position(i, t);
             int index = Math.round(pos);
             boolean settled = t >= settleTime(i);
-            if (index != lastIndex[i] && !settled && t > SPIN_FROM && t - lastTick >= 65) {
+            if (index != lastIndex[i] && !settled && t > spinFrom && t - lastTick >= 65) {
                 lastIndex[i] = index;
                 lastTick = t;   // one shared rattle, so three fast reels don't turn into noise
                 sound(SoundEvents.NOTE_BLOCK_HAT.value(), 1.4f, 0.7f);
@@ -657,7 +641,7 @@ public class SlayerSlots implements ClientModInitializer {
                 sound(SoundEvents.AMETHYST_BLOCK_CHIME, 0.9f + i * 0.25f, 1f);
             }
             int x = -width / 2 + i * (W + GAP);
-            long age = t - APPEAR[i];
+            long age = t - appearAt(i);
             if (age < 0) continue;              // not teleported in yet
             if (!appeared[i]) {
                 appeared[i] = true;
@@ -709,8 +693,8 @@ public class SlayerSlots implements ClientModInitializer {
 
         double[] sums = new double[6];
         for (Loot l : table(slayer)) sums[tierOf(l.chance())] += l.chance();
-        for (int tier = 5; tier >= 1 && t >= SPIN_FROM; tier--) {
-            int x = -width / 2 + (5 - tier) * width / 5 + width / 10;
+        for (int tier = 5; tier >= 1 && t >= spinFrom; tier--) {
+            int x = -legendWidth / 2 + (5 - tier) * legendWidth / 5 + legendWidth / 10;
             g.fill(x - 30, half + 10, x + 30, half + 13, COLORS[tier]);
             g.centeredText(font, RARITY[tier], x, half + 17, COLORS[tier]);
             String percent = sums[tier] == 0 ? "-" : new java.math.BigDecimal(sums[tier])
@@ -726,10 +710,10 @@ public class SlayerSlots implements ClientModInitializer {
                 sound(SoundEvents.NOTE_BLOCK_PLING.value(), notes[fanfare], 1f);
                 if (++fanfare == count) sound(best >= 3 ? SoundEvents.UI_TOAST_CHALLENGE_COMPLETE : SoundEvents.PLAYER_LEVELUP, 1f, 1f);
             }
-            // more than three drops: list the rest underneath
-            for (int i = REELS; i < showing.size(); i++) {
+            // more than five drops: list the rest underneath
+            for (int i = n; i < showing.size(); i++) {
                 Drop d = grade(showing.get(i).drop());
-                g.centeredText(font, "+ " + d.name(), 0, half + 42 + (i - REELS) * 10, COLORS[d.tier()]);
+                g.centeredText(font, "+ " + d.name(), 0, half + 42 + (i - n) * 10, COLORS[d.tier()]);
             }
         }
         g.pose().popMatrix();
