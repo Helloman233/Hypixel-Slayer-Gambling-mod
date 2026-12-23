@@ -580,6 +580,80 @@ public class SlayerSlots implements ClientModInitializer {
         return pos;
     }
 
+    static float smooth(float x) {
+        x = Math.max(0f, Math.min(1f, x));
+        return x * x * (3 - 2 * x);
+    }
+
+    static void sound(SoundEvent e, float pitch, float volume) {
+        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(e, pitch, volume));
+    }
+
+    static ItemStack fallback(String n) {
+        Item item = n.equals("Nothing") ? Items.BARRIER
+            : n.matches(".* (I|III|VI|VII)") && !n.contains("Rune") ? Items.ENCHANTED_BOOK
+            : n.contains("Rune") ? Items.MAGMA_CREAM
+            : n.contains("Book") ? Items.ENCHANTED_BOOK
+            : n.contains("Shard") ? Items.AMETHYST_SHARD
+            : n.contains("Powder") ? Items.BLAZE_POWDER
+            : n.contains("Arrows") ? Items.ARROW
+            : n.contains("Flesh") ? Items.ROTTEN_FLESH
+            : n.contains("Blade") ? Items.DIAMOND_HOE
+            : n.contains("Catalyst") || n.contains("Core") ? Items.NETHER_STAR
+            : n.contains("Poison") || n.contains("Water") ? Items.EXPERIENCE_BOTTLE
+            : n.contains("Eye") ? Items.ENDER_EYE
+            : n.contains("Heart") ? Items.HEART_OF_THE_SEA
+            : Items.EMERALD;
+        return new ItemStack(item);
+    }
+
+    /** Rounded rectangle at 2x resolution; rows with the same inset are drawn as one strip. */
+    static void rounded(GuiGraphicsExtractor g, int x1, int y1, int x2, int y2, int radius, int color) {
+        g.pose().pushMatrix();
+        g.pose().scale(0.5f, 0.5f);
+        int r = radius * 2, left = x1 * 2, right = x2 * 2, top = y1 * 2, bottom = y2 * 2;
+        g.fill(left, top + r, right, bottom - r, color);
+        for (int row = 0; row < r; ) {
+            int inset = inset(r, row), next = row + 1;
+            while (next < r && inset(r, next) == inset) next++;
+            g.fill(left + inset, top + row, right - inset, top + next, color);
+            g.fill(left + inset, bottom - next, right - inset, bottom - row, color);
+            row = next;
+        }
+        g.pose().popMatrix();
+    }
+
+    static int inset(int r, int row) {
+        double dy = r - row - 0.5;
+        return (int) Math.round(r - Math.sqrt(r * r - dy * dy));
+    }
+
+    static int argb(float alpha, int rgb) {
+        return (Math.max(0, Math.min(255, (int) (alpha * 255))) << 24) | rgb;
+    }
+
+    /** Light pouring from the ceiling onto a reel, with a glow around it. Drawn behind the reel. */
+    static void beam(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
+        float light = 0.75f + 0.25f * (1 - smooth(age / 700f));
+        int ceiling = top - 260, floor = bottom + 30;
+        for (int y = ceiling; y < floor; y += 8) {
+            float down = (y - ceiling) / (float) (floor - ceiling);
+            float fade = 1 - 0.55f * down;
+            for (int layer = 0; layer < 3; layer++) {
+                int spread = (int) ((14 + down * (W / 2f + 22)) * (1 - layer * 0.28f));
+                g.fill(mid - spread, y, mid + spread, y + 8, argb(0.18f * light * fade, layer < 2 ? 0xFFE9A8 : 0xFFFBEA));
+            }
+        }
+        for (int glow = 3; glow >= 1; glow--)
+            rounded(g, mid - W / 2 - glow * 8, top - glow * 8, mid + W / 2 + glow * 8, bottom + glow * 8, 10 + glow * 8, argb(0.1f * light, 0xFFE9A8));
+    }
+
+    /** A warm wash over the reel so it looks lit; strongest the moment it arrives. */
+    static void wash(GuiGraphicsExtractor g, int mid, int top, int bottom, long age) {
+        float flash = 1 - smooth(age / 700f);
+        g.fillGradient(mid - W / 2, top, mid + W / 2, bottom, argb(0.22f + 0.6f * flash, 0xFFFBEA), argb(0.5f * flash, 0xFFFBEA));
+    }
+
     void render(GuiGraphicsExtractor g, DeltaTracker delta) {
         if (start == 0) return;
         if (!resolved) {
