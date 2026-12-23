@@ -36,6 +36,38 @@ public class SlayerSlots implements ClientModInitializer {
         "Endermen", "Twilight Arrow Poison=5|Null Atom=5|Mana Steal I=2.5|Transmission Tuner=2.5|Smarty Pants I=2|Summoning Eye=1|Hazmat Enderman=1|Pocket Espresso Machine=.5|End Rune=.5|Etherwarp Merger=.5|Endersnake Rune=.25|Big Brain III=.25|Handy Blood Chalice=.25|Sinful Dice=.25|Void Conqueror Enderman Skin=.25|Paragon Shard=.1|Enchant Rune=.075|End Stone Idol=.075|Judgement Core=.075|Exceedingly Rare Ender Artifact Upgrade=.05|Byzantium Dye=.0004",
         "Blazes", "Enchanted Blaze Powder=5|Bundle of Magma Arrows=5|Gabagool Distillate=5|Wisp's Ice-Flavored Water=2.5|Lavatears Rune=2.5|Mana Disintegrator=2.5|Kelvin Inverter=2.5|Scorched Power Crystal=2.5|Fine Opal Gemstone=2.5|Inferno Demonlord Shard=2|Duplex I=2|Scorched Books=1|Archfiend Dice=1|Smoldering VI=.25|Fiery Burst Rune=.25|High Class Archfiend Dice=.25|Paragon Shard=.1|Subzero Inverter=.1|Wilson's Engineering Plans=.1|Sharpness VII=.05|Flame Dye=.0004",
         "Vampires", "Enchanted Book Bundle (Quantum III)=10|Soultwist Rune=10|Bubba Blister=7.5|Fang-tastic Chocolate Chip=7.5|Guardian Lucky Block=5|McGrubber's Burger=2.5|Enchanted Book Bundle (The One)=1.75|Unfanged Vampire Part=1|Sangria Dye=.02");
+    // drops first available at boss tier I, II, III, IV and V (Hypixel SkyBlock Wiki, December 2026)
+    static final Map<String, String[]> TIERS = Map.of(
+        "Zombies", new String[]{"Matcha Dye",
+            "Foul Flesh|Undead Catalyst|Revenant Catalyst|Pestilence Rune",
+            "Revenant Shard|Smite VI|Beheaded Horror",
+            "Paragon Shard|Snake Rune|Festering Maggot|Scythe Blade",
+            "Revenant Viscera|Shredded Sinew|Severed Hand|Warden Heart"},
+        "Spiders", new String[]{"Brick Red Dye",
+            "Toxic Arrow Poison|Spider Catalyst|Bite Rune",
+            "Tarantula Catalyst|Bane of Arthropods VI|Fly Swatter|Tarantula Talisman",
+            "Paragon Shard|Darkness Within Rune|Vial of Venom|Digested Mosquito",
+            "Tarantula Silk|Primordial Shard|Shriveled Wasp|Ensnared Snail|Primordial Eye"},
+        "Wolves", new String[]{"Celeste Dye",
+            "Hamster Wheel|Spirit Rune",
+            "Furball|Critical VI|Butcher VI|Red Claw Egg|Slayen't Ring",
+            "Paragon Shard|Couture Rune|Overflux Capacitor|Bowl of Fresh Air|Grizzly Salmon",
+            "Golden Tooth|Packmaster Shard|Ever Regenerating Heart|Nature Spirit|Pointy Eye|Soul of the Omega|Plasma Nucleus"},
+        "Endermen", new String[]{"Byzantium Dye",
+            "Twilight Arrow Poison|Summoning Eye|Endersnake Rune",
+            "Mana Steal I|Transmission Tuner|Null Atom|Hazmat Enderman|Big Brain III",
+            "Smarty Pants I|Pocket Espresso Machine|End Rune|Etherwarp Merger|Handy Blood Chalice|Sinful Dice|Void Conqueror Enderman Skin|Paragon Shard|Enchant Rune|End Stone Idol|Judgement Core|Exceedingly Rare Ender Artifact Upgrade"},
+        "Blazes", new String[]{"Flame Dye",
+            "Enchanted Blaze Powder|Bundle of Magma Arrows|Wisp's Ice-Flavored Water|Lavatears Rune|Mana Disintegrator|Scorched Books|Gabagool Distillate|Kelvin Inverter|Inferno Demonlord Shard",
+            "Scorched Power Crystal|Archfiend Dice|Smoldering VI",
+            "Fine Opal Gemstone|Paragon Shard|Duplex I|Fiery Burst Rune|High Class Archfiend Dice|Subzero Inverter|Wilson's Engineering Plans|Sharpness VII"},
+        "Vampires", new String[]{"Sangria Dye",
+            "Enchanted Book Bundle (Quantum III)|Soultwist Rune|Bubba Blister|Fang-tastic Chocolate Chip",
+            "Guardian Lucky Block",
+            "McGrubber's Burger|Unfanged Vampire Part",
+            "Enchanted Book Bundle (The One)"});
+    static final String[] ROMAN = {"I", "II", "III", "IV", "V"};
+
     static final String[] RARITY = {"", "COMMON", "RARE", "EPIC", "MYTHIC", "GOLD"};
 
     record Loot(String name, double chance) {}
@@ -448,6 +480,7 @@ public class SlayerSlots implements ClientModInitializer {
         resolved = false;
         fanfare = 0;
         lastTick = 0;
+        impactAt = 0;
         java.util.Arrays.fill(appeared, false);
         start = System.currentTimeMillis();
         startNanos = System.nanoTime();
@@ -479,8 +512,9 @@ public class SlayerSlots implements ClientModInitializer {
     final boolean[] appeared = new boolean[REELS];
 
     static long duration(int reel) { return 5000 + reel * 2000L; }
-    static final float ITEMS_PER_MS = 0.025f;   // how fast the reels spin
+    static final float ITEMS_PER_MS = 0.008f;   // how fast the reels spin
     long lastTick;
+    long impactAt;       // when the last reel landed
 
     long settleTime(int reel) { return SPIN_FROM + duration(reel) + (reel == baitReel ? HOLD + BACK : 0); }
 
@@ -616,6 +650,7 @@ public class SlayerSlots implements ClientModInitializer {
             }
             if (settled && !stopped[i]) {
                 stopped[i] = true;
+                impactAt = System.nanoTime();
                 // landing: heavy thud, bass hit and a chime
                 sound(SoundEvents.ANVIL_LAND, 0.6f, 0.5f);
                 sound(SoundEvents.NOTE_BLOCK_BASS.value(), 0.5f, 1f);
@@ -699,6 +734,13 @@ public class SlayerSlots implements ClientModInitializer {
         }
         g.pose().popMatrix();
 
+        // impact frame: a hard white frame, a hard dark one, then straight back
+        long hit = impactAt == 0 ? Long.MAX_VALUE : (System.nanoTime() - impactAt) / 1_000_000;
+        if (hit < 90) {
+            g.nextStratum();
+            g.fill(0, 0, g.guiWidth(), g.guiHeight(), hit < 50 ? 0xFFFFFFFF : 0xC0000000);
+        }
+
         if (done && best > 0) {
             float s = (t - end) / 1000f;
             Random r = new Random(7);
@@ -755,8 +797,19 @@ public class SlayerSlots implements ClientModInitializer {
             int tab = Math.min(62, (width - 8) / BOSSES.length);
             int column = Math.min(62, (width - 8) / 5);
             int half = Math.min(200, (width - 12) / 2);
-            int rows = (table(shown).size() + 1) / 2;
-            int rowHeight = Math.max(9, Math.min(12, (height - 110) / Math.max(1, rows)));
+            // one line per header (no odds) or drop, grouped by the lowest boss tier that gives it
+            List<Loot> loot = table(shown).stream().sorted(Comparator.comparingDouble(Loot::chance)).toList();
+            List<Loot> lines = new ArrayList<>();
+            String[] tiers = TIERS.get(shown);
+            for (int tier = 0; tier < tiers.length; tier++) {
+                List<String> names = Arrays.asList(tiers[tier].split("\\|"));
+                lines.add(new Loot("Tier " + ROMAN[tier] + "+ boss", -1));
+                for (Loot l : loot) if (names.contains(l.name())) lines.add(l);
+            }
+            int rows = (lines.size() + 1) / 2;
+            if (lines.get(rows - 1).chance() < 0) rows--;    // no header stranded at the bottom
+            int tallest = Math.max(rows, lines.size() - rows);
+            int rowHeight = Math.max(9, Math.min(12, (height - 104) / Math.max(1, tallest)));
             // backgrounds go first so the buttons sit on top of them
             box(g, mid - 112, 3, mid + 122, 44);
             g.fill(mid - tab * BOSSES.length / 2 - 3, 44, mid + tab * BOSSES.length / 2 + 1, 68, 0xFFC6C6C6);
@@ -764,12 +817,11 @@ public class SlayerSlots implements ClientModInitializer {
                 int x = mid + (3 - tier) * column;
                 box(g, x - column / 2 + 1, 69, x + column / 2 - 1, 93);
             }
-            box(g, mid - half - 4, 93, mid + half + 4, 100 + rows * rowHeight);
+            box(g, mid - half - 4, 93, mid + half + 4, 100 + tallest * rowHeight);
             super.extractRenderState(g, mouseX, mouseY, delta);
             g.centeredText(font, "Slayer Slots", mid, 8, 0xFFFFFFFF);
             g.centeredText(font, "Speed " + speed + "x", mid - 25, 28, 0xFFFFFFFF);
 
-            List<Loot> loot = table(shown).stream().sorted(Comparator.comparingDouble(Loot::chance)).toList();
             double[] sums = new double[6];
             for (Loot l : loot) sums[tierOf(l.chance())] += l.chance();
             for (int tier = 5; tier >= 1; tier--) {
@@ -778,14 +830,18 @@ public class SlayerSlots implements ClientModInitializer {
                 g.centeredText(font, sums[tier] == 0 ? "-" : percent(sums[tier]), x, 82, COLORS[tier]);
             }
 
-            for (int i = 0; i < loot.size(); i++) {
-                Loot l = loot.get(i);
+            for (int i = 0; i < lines.size(); i++) {
+                Loot l = lines.get(i);
                 int x = i < rows ? mid - half : mid + 4;
-                int y = 97 + (i % rows) * rowHeight;
+                int y = 97 + (i < rows ? i : i - rows) * rowHeight;
+                if (l.chance() < 0) {
+                    g.text(font, l.name(), x, y, 0xFF55FFFF);
+                    continue;
+                }
                 String odds = percent(l.chance());
-                int room = half - 8 - font.width(odds) - 6;
+                int room = half - 14 - font.width(odds) - 6;
                 String name = font.width(l.name()) > room ? font.plainSubstrByWidth(l.name(), room - 8) + ".." : l.name();
-                g.text(font, name, x, y, COLORS[tierOf(l.chance())]);
+                g.text(font, name, x + 6, y, COLORS[tierOf(l.chance())]);
                 g.text(font, odds, x + half - 8 - font.width(odds), y, 0xFFFFFFFF);
             }
         }
